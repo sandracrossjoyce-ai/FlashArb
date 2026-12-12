@@ -1,0 +1,91 @@
+import type { Opportunity } from '@fla/shared';
+import { formatBps, formatUsd, shortHash, timeAgo } from '@fla/shared';
+
+interface OpportunitiesTableProps {
+  opportunities: Opportunity[];
+  now: number;
+}
+
+const STATUS_TONE: Record<Opportunity['status'], string> = {
+  detected: 'neutral',
+  simulated: 'accent',
+  submitted: 'accent',
+  confirmed: 'positive',
+  reverted: 'negative',
+  skipped: 'muted',
+  expired: 'muted',
+};
+
+export function OpportunitiesTable({ opportunities, now }: OpportunitiesTableProps) {
+  return (
+    <section className="panel table-panel">
+      <div className="panel-head">
+        <h2>Opportunities</h2>
+        <span className="muted">latest {opportunities.length}</span>
+      </div>
+
+      <div className="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Route</th>
+              <th>Provider</th>
+              <th className="num">Loan</th>
+              <th className="num">Spread</th>
+              <th className="num">Est. profit</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {opportunities.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="empty">
+                  Waiting for the first opportunity…
+                </td>
+              </tr>
+            ) : (
+              opportunities.map((opportunity) => (
+                <tr key={opportunity.id}>
+                  <td className="nowrap muted">{timeAgo(opportunity.createdAt, now)}</td>
+                  <td>
+                    <div className="route">{opportunity.direction}</div>
+                    <div className="muted small">{opportunity.pair}</div>
+                  </td>
+                  <td>
+                    <span className={`pill provider-${opportunity.provider}`}>
+                      {opportunity.provider === 'aave' ? 'Aave V3' : 'Morpho'}
+                    </span>
+                  </td>
+                  <td className="num">{formatUsd(opportunity.loanAmountUsd)}</td>
+                  <td className="num">{formatBps(opportunity.spreadBps)}</td>
+                  <td className={`num ${opportunity.expectedProfitUsd >= 0 ? 'positive' : 'negative'}`}>
+                    {formatUsd(opportunity.expectedProfitUsd)}
+                  </td>
+                  <td>
+                    <span className={`status status-${STATUS_TONE[opportunity.status]}`}>
+                      {opportunity.status}
+                    </span>
+                    {opportunity.txHash ? (
+                      <a
+                        className="tx mono"
+                        href={`https://basescan.org/tx/${opportunity.txHash}`}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        {shortHash(opportunity.txHash)}
+                      </a>
+                    ) : null}
+                    {opportunity.reason ? (
+                      <div className="muted small reason">{opportunity.reason}</div>
+                    ) : null}
+                  </td>
+                </tr>
+              ))
+            )}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}

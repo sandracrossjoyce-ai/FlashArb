@@ -1,0 +1,37 @@
+name: flash-arb
+
+services:
+  bot:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.bot
+    image: flash-arb-bot:dev
+    env_file:
+      - ../.env
+    environment:
+      BOT_API_HOST: 0.0.0.0
+      BOT_API_PORT: 8787
+      RUNTIME_DIR: /app/bot/runtime
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - bot-runtime:/app/bot/runtime
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.web
+      args:
+        BOT_API_URL: http://bot:8787
+    image: flash-arb-web:dev
+    environment:
+      BOT_API_URL: http://bot:8787
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - bot
+    restart: unless-stopped
+
+volumes:
+  bot-runtime:

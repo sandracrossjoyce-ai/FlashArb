@@ -1,0 +1,34 @@
+# dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# builds
+dist/
+.next/
+out/
+cache/
+contracts/out/
+contracts/cache/
+*.tsbuildinfo
+
+# env & secrets
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# runtime data
+runtime/
+*.log
+bot/runtime/
+
+# foundry libs (install with: npm run contracts:install)
+contracts/lib/
+contracts/broadcast/
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

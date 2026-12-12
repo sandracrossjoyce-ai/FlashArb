@@ -1,0 +1,26 @@
+import type { Metadata, Viewport } from 'next';
+import '@rainbow-me/rainbowkit/styles.css';
+import './globals.css';
+import { Providers } from '@/components/providers';
+
+export const metadata: Metadata = {
+  title: 'Flash Arb — Base dashboard',
+  description:
+    'Live flash-loan arbitrage dashboard for a Base-first executor and TypeScript bot.',
+};
+
+export const viewport: Viewport = {
+  themeColor: '#070a08',
+  width: 'device-width',
+  initialScale: 1,
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <body>
+        <Providers>{children}</Providers>
+      </body>
+    </html>
+  );
+}

@@ -1,0 +1,16 @@
+node_modules
+**/node_modules
+**/.next
+**/dist
+**/out
+**/cache
+contracts/lib
+contracts/out
+contracts/cache
+.git
+.env
+.env.*
+!.env.example
+runtime
+bot/runtime
+*.log

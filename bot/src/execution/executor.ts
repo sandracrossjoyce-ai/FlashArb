@@ -1,0 +1,317 @@
+import { randomUUID } from 'node:crypto';
+import {
+  formatEther,
+  formatUnits,
+  parseEventLogs,
+  type Account,
+  type Address,
+  type Hash,
+  type WalletClient,
+} from 'viem';
+import { base } from 'viem/chains';
+import {
+  flashArbExecutorAbi,
+  type ArbParams,
+  type Opportunity,
+  type OpportunityStatus,
+  type Trade,
+} from '@fla/shared';
+import type { BotPublicClient } from '../chain/client';
+import type { BotConfig } from '../config';
+import { logger } from '../logger';
+import type { Notifier } from '../ops/telegram';
+import type { RiskManager } from '../state/risk';
+import type { Store } from '../state/store';
+
+export interface ExecutionResult {
+  trade?: Trade;
+  status: OpportunityStatus;
+  reason?: string;
+}
+
+function shortError(error: unknown): string {
+  const record = error as { shortMessage?: unknown; message?: unknown };
+  if (typeof record?.shortMessage === 'string' && record.shortMessage.length > 0) {
+    return record.shortMessage.slice(0, 300);
+  }
+  if (typeof record?.message === 'string' && record.message.length > 0) {
+    return record.message.slice(0, 300);
+  }
+  return String(error).slice(0, 300);
+}
+
+export class ExecutionService {
+  private keeper?: Address;
+  private readonly tokenDecimals: Record<string, number>;
+
+  constructor(
+    private readonly config: BotConfig,
+    private readonly clients: {
+      publicClient: BotPublicClient;
+      wallet?: WalletClient;
+      account?: Account;
+    },
+    private readonly store: Store,
+    private readonly risk: RiskManager,
+    private readonly notifier: Notifier,
+  ) {
+    this.tokenDecimals = Object.fromEntries(
+      Object.values(config.tokens).map((token) => [token.address.toLowerCase(), token.decimals]),
+    );
+  }
+
+  async execute(
+    opportunity: Opportunity,
+    plan: ArbParams,
+    basePriceUsd: number,
+  ): Promise<ExecutionResult> {
+    if (!this.config.executor) {
+      return this.recordPaperResult(
+        opportunity,
+        'skipped',
+        'EXECUTOR_ADDRESS is not configured; simulation skipped',
+      );
+    }
+
+    if (this.config.dryRun) {
+      return this.simulateOnly(opportunity, plan, basePriceUsd);
+    }
+
+    return this.executeLive(opportunity, plan, basePriceUsd);
+  }
+
+  private async simulateOnly(
+    opportunity: Opportunity,
+    plan: ArbParams,
+    basePriceUsd: number,
+  ): Promise<ExecutionResult> {
+    try {
+      const account = await this.resolveSimulationAccount();
+      if (!account) {
+        return this.recordPaperResult(
+          opportunity,
+          'skipped',
+          'No keeper/account available for simulation',
+        );
+      }
+
+      await this.clients.publicClient.simulateContract({
+        account,
+        address: this.config.executor!,
+        abi: flashArbExecutorAbi,
+        functionName: 'execute',
+        args: [plan],
+      });
+
+      const trade: Trade = {
+        id: randomUUID(),
+        opportunityId: opportunity.id,
+        createdAt: Date.now(),
+        pair: opportunity.pair,
+        provider: opportunity.provider,
+        loanAmountUsd: opportunity.loanAmountUsd,
+        profitUsd: opportunity.expectedProfitUsd,
+        gasCostUsd: 0,
+        status: 'simulated',
+      };
+      this.store.recordTrade(trade);
+      logger.info(
+        { pair: opportunity.pair, profitUsd: opportunity.expectedProfitUsd },
+        'Paper simulation succeeded',
+      );
+      return { trade, status: 'simulated' };
+    } catch (error) {
+      const message = shortError(error);
+      logger.warn({ pair: opportunity.pair, error: message }, 'Paper simulation reverted');
+      return this.recordPaperResult(opportunity, 'reverted', message);
+    }
+  }
+
+  private async executeLive(
+    opportunity: Opportunity,
+    plan: ArbParams,
+    basePriceUsd: number,
+  ): Promise<ExecutionResult> {
+    const { publicClient, wallet, account } = this.clients;
+    if (!wallet || !account) {
+      return this.recordPaperResult(opportunity, 'skipped', 'Wallet is not configured');
+    }
+
+    let pendingHash: Hash | undefined;
+
+    try {
+      const simulation = await publicClient.simulateContract({
+        account,
+        address: this.config.executor!,
+        abi: flashArbExecutorAbi,
+        functionName: 'execute',
+        args: [plan],
+      });
+
+      const gas =
+        simulation.request.gas ??
+        (await publicClient.estimateContractGas({
+          account,
+          address: this.config.executor!,
+          abi: flashArbExecutorAbi,
+          functionName: 'execute',
+          args: [plan],
+        }));
+
+      const hash = await wallet.writeContract({
+        address: this.config.executor!,
+        abi: flashArbExecutorAbi,
+        functionName: 'execute',
+        args: [plan],
+        account,
+        chain: base,
+        gas: (gas * 130n) / 100n,
+      });
+      pendingHash = hash;
+
+      const receipt = await publicClient.waitForTransactionReceipt({
+        hash,
+        confirmations: 1,
+        timeout: 90_000,
+      });
+
+      const events = parseEventLogs({
+        abi: flashArbExecutorAbi,
+        eventName: 'ArbExecuted',
+        logs: receipt.logs,
+      });
+
+      const profitRaw = events.length > 0 ? events[0]!.args.profit : 0n;
+      const decimals = this.tokenDecimals[plan.asset.toLowerCase()] ?? 18;
+      const profitUsd = Number(formatUnits(profitRaw, decimals)) * basePriceUsd;
+
+      const gasCostWei = receipt.gasUsed * (receipt.effectiveGasPrice ?? 0n);
+      const gasCostUsd = Number(formatEther(gasCostWei)) * basePriceUsd;
+
+      const confirmed = receipt.status === 'success';
+      const trade: Trade = {
+        id: randomUUID(),
+        opportunityId: opportunity.id,
+        createdAt: Date.now(),
+        pair: opportunity.pair,
+        provider: opportunity.provider,
+        loanAmountUsd: opportunity.loanAmountUsd,
+        profitUsd: confirmed ? profitUsd : 0,
+        gasUsed: receipt.gasUsed.toString(),
+        gasCostUsd,
+        txHash: hash,
+        status: confirmed ? 'confirmed' : 'reverted',
+        ...(confirmed ? {} : { error: 'Transaction reverted on-chain' }),
+      };
+      this.store.recordTrade(trade);
+
+      const risk = this.risk.recordResult(
+        confirmed ? profitUsd - gasCostUsd : -gasCostUsd,
+        confirmed,
+      );
+
+      const message = confirmed
+        ? `Confirmed arb ${opportunity.pair}: +$${profitUsd.toFixed(2)} profit, $${gasCostUsd.toFixed(2)} gas, ${hash}`
+        : `Reverted arb ${opportunity.pair}: $${gasCostUsd.toFixed(2)} gas lost, ${hash}`;
+      await this.notifier.send(message);
+      if (!risk.ok) {
+        await this.notifier.send(`Bot paused: ${risk.reason ?? 'risk limit'}`);
+        logger.warn({ reason: risk.reason }, 'Risk manager paused the bot');
+      }
+
+      logger.info(
+        { pair: opportunity.pair, confirmed, profitUsd, gasCostUsd, hash },
+        confirmed ? 'Arbitrage confirmed' : 'Arbitrage reverted',
+      );
+
+      return { trade, status: confirmed ? 'confirmed' : 'reverted' };
+    } catch (error) {
+      const message = shortError(error);
+      logger.error({ pair: opportunity.pair, error: message }, 'Execution failed');
+
+      // The transaction was broadcast but we never saw a receipt. Do not call
+      // it reverted: it may still land. Record it as submitted and let a human
+      // (or a future reconciler) resolve it on Basescan before retrying.
+      if (pendingHash) {
+        const trade: Trade = {
+          id: randomUUID(),
+          opportunityId: opportunity.id,
+          createdAt: Date.now(),
+          pair: opportunity.pair,
+          provider: opportunity.provider,
+          loanAmountUsd: opportunity.loanAmountUsd,
+          profitUsd: 0,
+          gasCostUsd: 0,
+          txHash: pendingHash,
+          status: 'submitted',
+          error: `Receipt timeout after broadcast: ${message}`,
+        };
+        this.store.recordTrade(trade);
+        await this.notifier.send(
+          `Unresolved tx ${opportunity.pair}: ${pendingHash} — check Basescan before resuming`,
+        );
+        return { trade, status: 'submitted', reason: trade.error };
+      }
+
+      const trade: Trade = {
+        id: randomUUID(),
+        opportunityId: opportunity.id,
+        createdAt: Date.now(),
+        pair: opportunity.pair,
+        provider: opportunity.provider,
+        loanAmountUsd: opportunity.loanAmountUsd,
+        profitUsd: 0,
+        gasCostUsd: 0,
+        status: 'reverted',
+        error: message,
+      };
+      this.store.recordTrade(trade);
+      this.risk.recordResult(0, false);
+      await this.notifier.send(`Execution error ${opportunity.pair}: ${message.slice(0, 180)}`);
+      return { trade, status: 'reverted' };
+    }
+  }
+
+  private recordPaperResult(
+    opportunity: Opportunity,
+    status: 'reverted' | 'skipped',
+    error: string,
+  ): ExecutionResult {
+    if (status === 'skipped') {
+      return { status, reason: error };
+    }
+
+    this.risk.recordResult(0, false);
+    const trade: Trade = {
+      id: randomUUID(),
+      opportunityId: opportunity.id,
+      createdAt: Date.now(),
+      pair: opportunity.pair,
+      provider: opportunity.provider,
+      loanAmountUsd: opportunity.loanAmountUsd,
+      profitUsd: 0,
+      gasCostUsd: 0,
+      status: 'reverted',
+      error,
+    };
+    this.store.recordTrade(trade);
+    return { trade, status };
+  }
+
+  private async resolveSimulationAccount(): Promise<Account | Address | undefined> {
+    if (this.clients.account) return this.clients.account;
+    if (this.keeper) return this.keeper;
+    if (!this.config.executor) return undefined;
+
+    try {
+      this.keeper = await this.clients.publicClient.readContract({
+        address: this.config.executor,
+        abi: flashArbExecutorAbi,
+        functionName: 'keeper',
+      });
+      return this.keeper;
+    } catch {
+      return undefined;
+    }
+  }
+}

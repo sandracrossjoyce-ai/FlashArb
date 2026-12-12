@@ -1,0 +1,30 @@
+{
+  "name": "flash-loan-arbitrage",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Flash-loan arbitrage monorepo: Foundry executor, TypeScript bot, Next.js dashboard. Base-first.",
+  "workspaces": [
+    "shared",
+    "bot",
+    "web"
+  ],
+  "scripts": {
+    "setup": "npm install && npm run contracts:install",
+    "contracts:install": "cd contracts && forge install foundry-rs/forge-std@v1.18.0 --no-git && forge install OpenZeppelin/openzeppelin-contracts@v5.7.0 --no-git",
+    "contracts:build": "cd contracts && forge build",
+    "contracts:test": "cd contracts && forge test -vvv",
+    "contracts:fmt": "cd contracts && forge fmt",
+    "dev": "npm run dev -w @fla/web",
+    "dev:bot": "npm run dev -w @fla/bot",
+    "build": "npm run build -w @fla/bot && npm run build -w @fla/web",
+    "typecheck": "npm run typecheck -w @fla/bot && npm run typecheck -w @fla/web",
+    "test": "npm run test -w @fla/bot",
+    "verify:addresses": "npm run verify:addresses -w @fla/bot"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.2"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
