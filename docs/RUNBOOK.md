@@ -194,6 +194,7 @@ The compose file binds ports to loopback. If you expose the dashboard, put it be
 | `No Uniswap V3 pools discovered` | Wrong token addresses, fee tiers, or RPC | Verify addresses; try `UNIV3_FEE_TIERS=100,500,3000,10000` |
 | Dashboard shows disconnected | Bot not running or wrong `BOT_API_URL` | Start bot; check `http://127.0.0.1:8787/api/health` |
 | Simulations always revert | Detector too optimistic / stale quotes / missing approval | Lower `MAX_LOAN_USD`, increase `SLIPPAGE_BPS`, inspect the revert reason in logs |
+| Hydration warning about `data-gr-*` on `<body>` | Grammarly/browser extension rewrites the DOM before React hydrates | Harmless; outer elements use `suppressHydrationWarning`. Disable the extension or ignore |
 | `NotKeeper` on execute | Bot key does not match contract keeper | Rotate keeper or fix `BOT_PRIVATE_KEY` |
 | `NotProfitable` | On-chain gate not met after slippage/gas | Planner or detector bug; do not loosen blindly |
 | `ContractPaused` | Owner paused the contract | Investigate, then `setPaused(false)` |
