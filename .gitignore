@@ -18,10 +18,14 @@ contracts/cache/
 .env.*.local
 !.env.example
 
-# runtime data
+# runtime data & trained model artifacts
 runtime/
 *.log
 bot/runtime/
+models/*.json
+!models/.gitkeep
+ai/.venv/
+__pycache__/
 
 # foundry libs (install with: npm run contracts:install)
 contracts/lib/

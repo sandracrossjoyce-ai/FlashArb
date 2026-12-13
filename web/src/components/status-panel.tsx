@@ -57,6 +57,16 @@ export function StatusPanel({ status, generatedAt }: StatusPanelProps) {
             {status.paused ? 'Paused' : 'Armed'}
           </dd>
         </div>
+        {status.ai ? (
+          <div>
+            <dt>AI scorer</dt>
+            <dd title={status.ai.lastError}>
+              {status.ai.enabled
+                ? `${status.ai.scorerMode} · ${status.ai.modelVersion}`
+                : 'off'}
+            </dd>
+          </div>
+        ) : null}
       </dl>
 
       {status.lastError ? (

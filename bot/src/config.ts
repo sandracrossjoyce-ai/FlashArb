@@ -1,7 +1,7 @@
 import 'dotenv/config';
 
 import { isAddress, getAddress, type Address, type Hex } from 'viem';
-import type { BotMode, ProviderName } from '@fla/shared';
+import type { AiScorerMode, BotMode, ProviderName } from '@fla/shared';
 import { BASE_ADDRESSES, BASE_CHAIN_ID, BASE_CHAIN, BASE_TOKENS, POOL_TARGETS } from '@fla/shared';
 
 export interface BotConfig {
@@ -26,6 +26,15 @@ export interface BotConfig {
     dailyLossLimitUsd: number;
     preferredProvider: ProviderName;
     feeTiers: number[];
+  };
+  ai: {
+    scorerMode: AiScorerMode;
+    modelPath?: string;
+    minProbability: number;
+    minExpectedNetUsd: number;
+    featureLog: boolean;
+    persistenceSample: number;
+    maxCandidates: number;
   };
   executor?: Address;
   privateKey?: Hex;
@@ -59,6 +68,21 @@ function num(name: string, fallback: number): number {
 
 function int(name: string, fallback: number): number {
   return Math.trunc(num(name, fallback));
+}
+
+function bool(name: string, fallback: boolean): boolean {
+  const value = env(name);
+  if (value === undefined) return fallback;
+  const normalized = value.toLowerCase();
+  if (['1', 'true', 'yes', 'on'].includes(normalized)) return true;
+  if (['0', 'false', 'no', 'off'].includes(normalized)) return false;
+  throw new Error(`${name} must be a boolean (true/false), received "${value}"`);
+}
+
+function parseAiMode(): AiScorerMode {
+  const value = env('AI_SCORER_MODE') ?? 'shadow';
+  if (value === 'off' || value === 'shadow' || value === 'enforce') return value;
+  throw new Error('AI_SCORER_MODE must be one of: off, shadow, enforce');
 }
 
 function address(name: string): Address | undefined {
@@ -119,6 +143,25 @@ export function loadConfig(): BotConfig {
     throw new Error('PREFERRED_PROVIDER must be "aave" or "morpho"');
   }
 
+  const aiScorerMode = parseAiMode();
+  const aiModelPath = env('AI_MODEL_PATH');
+  if (aiScorerMode === 'enforce' && aiModelPath === undefined) {
+    throw new Error('AI_MODEL_PATH is required when AI_SCORER_MODE=enforce');
+  }
+  const aiMinProbability = num('AI_MIN_PROBABILITY', 0.55);
+  if (aiMinProbability < 0 || aiMinProbability > 1) {
+    throw new Error('AI_MIN_PROBABILITY must be between 0 and 1');
+  }
+  const aiMinExpectedNetUsd = num('AI_MIN_EXPECTED_NET_USD', 0.25);
+  if (aiMinExpectedNetUsd < 0) {
+    throw new Error('AI_MIN_EXPECTED_NET_USD must be >= 0');
+  }
+  const aiMaxCandidates = Math.min(25, Math.max(2, int('AI_MAX_CANDIDATES', 10)));
+  const aiPersistenceSample = Math.min(
+    aiMaxCandidates,
+    Math.max(0, int('AI_PERSISTENCE_SAMPLE', 3)),
+  );
+
   return {
     mode,
     dryRun: mode !== 'live',
@@ -141,6 +184,15 @@ export function loadConfig(): BotConfig {
       dailyLossLimitUsd: num('DAILY_LOSS_LIMIT_USD', 25),
       preferredProvider: preferred,
       feeTiers: parseFeeTiers(env('UNIV3_FEE_TIERS')),
+    },
+    ai: {
+      scorerMode: aiScorerMode,
+      modelPath: aiModelPath,
+      minProbability: aiMinProbability,
+      minExpectedNetUsd: aiMinExpectedNetUsd,
+      featureLog: bool('AI_FEATURE_LOG', true),
+      persistenceSample: aiPersistenceSample,
+      maxCandidates: aiMaxCandidates,
     },
     executor,
     privateKey: privateKeyValue,

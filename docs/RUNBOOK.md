@@ -74,6 +74,44 @@ If `EXECUTOR_ADDRESS` is empty, the bot detects and records opportunities but ma
 
 Let it run for at least a few hours across different market conditions before considering live mode. Pay attention to how often simulations revert; a high revert rate means the detector is too optimistic for your latency.
 
+## 3a. Optional: collect data and enable the AI scorer
+
+Start with scoring disabled while collecting a dataset:
+
+```bash
+# .env
+AI_SCORER_MODE=off
+AI_FEATURE_LOG=true
+AI_MAX_CANDIDATES=10
+AI_PERSISTENCE_SAMPLE=3
+```
+
+The bot appends `runtime/ai/features-paper.jsonl` and `runtime/ai/labels-paper.jsonl`. Persistence labels re-quote a rotating candidate sample at the same size on the next scan. Keep the files when stopping the bot; they are append-only and mode-scoped.
+
+Train offline after collecting enough labels (the default minimum is 120, but more is strongly preferable):
+
+```bash
+python -m venv ai/.venv
+ai/.venv/Scripts/python -m pip install -r ai/requirements.txt   # Windows
+python ai/train_scorer.py \
+  --features runtime/ai/features-paper.jsonl \
+  --labels runtime/ai/labels-paper.jsonl \
+  --out models/scorer-v1.json
+```
+
+Review `models/scorer-v1.metrics.json`. If the held-out policy does not beat the baseline, stop here and keep the current deterministic rule.
+
+Next run in shadow mode. Scores appear in the dashboard, but selection is unchanged:
+
+```bash
+AI_SCORER_MODE=shadow
+AI_MODEL_PATH=./models/scorer-v1.json
+AI_MIN_PROBABILITY=0.55       # use the trainer's suggested threshold
+AI_MIN_EXPECTED_NET_USD=0.25
+```
+
+Only after an out-of-sample shadow run should you consider `AI_SCORER_MODE=enforce`. The model can still only reject/rank candidates; it cannot relax any execution or risk gate. See [../ai/README.md](../ai/README.md) for targets and data-quality rules.
+
 ## 4. Deploy the executor
 
 ```bash
@@ -199,6 +237,10 @@ The compose file binds ports to loopback. If you expose the dashboard, put it be
 | `NotProfitable` | On-chain gate not met after slippage/gas | Planner or detector bug; do not loosen blindly |
 | `ContractPaused` | Owner paused the contract | Investigate, then `setPaused(false)` |
 | Telemetry silent | Telegram token/chat wrong or rate-limited | Check bot logs; test `sendMessage` manually |
+| AI dashboard column is `—` | No model loaded, demo mode, or scoring disabled | Set `AI_MODEL_PATH` and use paper/live mode; check Runtime → AI scorer |
+| `AI scorer failed to load` | Missing/malformed model JSON | Retrain or fix `AI_MODEL_PATH`; enforce mode intentionally refuses to start |
+| Trainer says too few rows | Not enough resolved persistence/simulation labels | Run paper longer with `AI_FEATURE_LOG=true`; do not fabricate negatives |
+| Python `Application Control policy` DLL error | Managed Windows host blocks SciPy native libraries | Use WSL/Linux/Docker or an approved Python environment |
 | Docker build fails on `npm ci` | Lockfile out of date | Run `npm install` and commit `package-lock.json` |
 
 ## 11. Logs and evidence
@@ -206,6 +248,7 @@ The compose file binds ports to loopback. If you expose the dashboard, put it be
 - Bot logs are JSON in production (`NODE_ENV=production`) and pretty-printed locally.
 - Set `LOG_LEVEL=debug` for quote-level detail; expect noise.
 - `runtime/store-<mode>.json` is a debounced snapshot of recent opportunities and trades.
+- `runtime/ai/features-<mode>.jsonl` and `labels-<mode>.jsonl` are the AI training dataset; preserve both together.
 - Basescan is the source of truth for confirmed transactions.
 
 Preserve `runtime/store-<mode>.json` and the console log before restarting after an incident.

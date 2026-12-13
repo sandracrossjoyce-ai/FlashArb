@@ -34,13 +34,14 @@ export function OpportunitiesTable({ opportunities, now }: OpportunitiesTablePro
               <th className="num">Loan</th>
               <th className="num">Spread</th>
               <th className="num">Est. profit</th>
+              <th className="num">AI score</th>
               <th>Status</th>
             </tr>
           </thead>
           <tbody>
             {opportunities.length === 0 ? (
               <tr>
-                <td colSpan={7} className="empty">
+                <td colSpan={8} className="empty">
                   Waiting for the first opportunity…
                 </td>
               </tr>
@@ -61,6 +62,21 @@ export function OpportunitiesTable({ opportunities, now }: OpportunitiesTablePro
                   <td className="num">{formatBps(opportunity.spreadBps)}</td>
                   <td className={`num ${opportunity.expectedProfitUsd >= 0 ? 'positive' : 'negative'}`}>
                     {formatUsd(opportunity.expectedProfitUsd)}
+                  </td>
+                  <td className="num">
+                    {opportunity.ai ? (
+                      <div>
+                        <span className={opportunity.ai.decision === 'take' ? 'positive' : 'muted'}>
+                          {(opportunity.ai.probability * 100).toFixed(0)}%
+                        </span>
+                        <div className="muted small">
+                          {opportunity.ai.shadow ? 'shadow · ' : ''}
+                          {opportunity.ai.decision}
+                        </div>
+                      </div>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
                   </td>
                   <td>
                     <span className={`status status-${STATUS_TONE[opportunity.status]}`}>

@@ -4,12 +4,12 @@ A Base-first flash-loan arbitrage monorepo: a Foundry executor contract, a TypeS
 
 > **This is research software, not a money printer.** Flash-loan arbitrage is competitive, latency-sensitive, and can lose money on gas, slippage, and adverse selection. Nothing here is audited. Run it in `demo` or `paper` mode until you have read every line and verified every address on-chain. See [docs/SECURITY.md](docs/SECURITY.md).
 
-## Verification snapshot (2026-12-12)
+## Verification snapshot (2026-12-13)
 
 | Check | Result |
 | --- | --- |
 | `forge test` | 17 passing |
-| `npm test` | 21 passing |
+| `npm test` | 37 passing |
 | `npm run typecheck` | clean |
 | `npm run build` | clean (bot + web) |
 | Base address bytecode | 10/10 verified at block 69,616,737 |
@@ -26,6 +26,7 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 | `bot/` | TypeScript, viem, Fastify, pino, Vitest | Pool discovery, quoting, opportunity detection, planning, simulation/execution, risk control, dashboard API |
 | `web/` | Next.js 15, React 19, wagmi v2, RainbowKit | Read-only dashboard: PnL, opportunities, trades, runtime status, wallet connect |
 | `shared/` | TypeScript | Domain types, Base addresses, ABIs, fee constants, formatting |
+| `ai/` | Python, scikit-learn | Offline trainer for the optional opportunity-persistence scorer |
 | `infra/` | Docker | Container builds and a compose stack for bot + web |
 
 ## Why this shape
@@ -60,6 +61,7 @@ Full details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 - Node.js >= 20 (developed on v26)
 - Git
 - Foundry (`forge`, `anvil`) — install with `foundryup`
+- Python 3.10+ only if you want to train the optional AI scorer
 - Docker is optional
 
 ### Install
@@ -150,6 +152,28 @@ This checks bytecode at each configured Base address. It does not prove the addr
 | `npm run contracts:test` | Foundry tests |
 | `npm run contracts:build` | `forge build` |
 | `npm run verify:addresses` | Check Base addresses for bytecode |
+| `npm run ai:train` | Train the scorer from paper-mode JSONL data (Python deps required) |
+
+## Optional AI opportunity scorer
+
+The bot can log decision-time features, re-quote a sample on the next scan for persistence labels, and score candidates with an offline-trained logistic-regression model. Inference is deterministic, local, and pure TypeScript; there is **no LLM or Python service in the transaction path**.
+
+```bash
+# 1. Collect real paper-mode data
+BOT_MODE=paper
+AI_SCORER_MODE=off
+AI_FEATURE_LOG=true
+
+# 2. Train after collecting enough labeled outcomes
+python -m pip install -r ai/requirements.txt
+npm run ai:train
+
+# 3. Evaluate without changing execution
+AI_SCORER_MODE=shadow
+AI_MODEL_PATH=./models/scorer-v1.json
+```
+
+Only after held-out validation and a shadow run should you consider `AI_SCORER_MODE=enforce`. Even then the model can only reject or rank candidates: the deterministic planner, cooldown, risk manager, slippage limits, and on-chain `minProfit` gate remain authoritative. See [ai/README.md](ai/README.md) for the complete workflow and data-quality rules.
 
 ## Modes
 
@@ -186,6 +210,7 @@ The bot exposes a small local API. The dashboard proxies `GET /api/dashboard` se
 │   ├── src/config.ts            # zod-free, explicit env validation
 │   ├── src/chain/               # viem clients + pool discovery
 │   ├── src/core/                # AMM math, quoter, detector, planner
+│   ├── src/ai/                  # feature logging, persistence labels, local scorer
 │   ├── src/execution/           # simulate + live execution
 │   ├── src/state/               # JSON store, risk manager
 │   ├── src/api/                 # Fastify dashboard API
@@ -193,6 +218,8 @@ The bot exposes a small local API. The dashboard proxies `GET /api/dashboard` se
 ├── web/
 │   └── src/app/                 # Next.js App Router dashboard
 ├── shared/                      # types, addresses, ABIs, formatting
+├── ai/                          # offline scikit-learn trainer + data guide
+├── models/                      # trained model artifacts (gitignored)
 ├── infra/                       # Dockerfiles + compose
 └── docs/                        # architecture, security, runbook
 ```
@@ -211,6 +238,7 @@ The bot exposes a small local API. The dashboard proxies `GET /api/dashboard` se
 - [Architecture](docs/ARCHITECTURE.md)
 - [Security model](docs/SECURITY.md)
 - [Runbook](docs/RUNBOOK.md)
+- [AI scorer training](ai/README.md)
 
 ## License
 

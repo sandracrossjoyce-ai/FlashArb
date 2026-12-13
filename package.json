@@ -19,7 +19,8 @@
     "build": "npm run build -w @fla/bot && npm run build -w @fla/web",
     "typecheck": "npm run typecheck -w @fla/bot && npm run typecheck -w @fla/web",
     "test": "npm run test -w @fla/bot",
-    "verify:addresses": "npm run verify:addresses -w @fla/bot"
+    "verify:addresses": "npm run verify:addresses -w @fla/bot",
+    "ai:train": "python ai/train_scorer.py --features runtime/ai/features-paper.jsonl --labels runtime/ai/labels-paper.jsonl --out models/scorer-v1.json"
   },
   "devDependencies": {
     "typescript": "^5.9.2"

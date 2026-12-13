@@ -1,23 +1,35 @@
 import { randomUUID } from 'node:crypto';
 import {
   formatUsd,
+  PROVIDER_FEE_BPS,
+  type AiFeaturesV1,
+  type AiLabelsV1,
+  type ArbParams,
   type BotStatus,
   type DashboardData,
   type Opportunity,
-  type PnlPoint,
-  type Stats,
   type TokenInfo,
   type Trade,
 } from '@fla/shared';
+import { AiDataset } from './ai/dataset';
+import { buildAiFeatures } from './ai/features';
+import { AiHistory, type RouteOutcomeKind } from './ai/history';
+import {
+  PersistenceTracker,
+  persistenceSample,
+  type PendingPersistence,
+} from './ai/persistence';
+import { AiScorer } from './ai/scorer';
 import { createPublicClientFor, createWalletFor, type BotPublicClient } from './chain/client';
 import { discoverPools, refreshPools } from './chain/discovery';
 import { ApiServer } from './api/server';
 import type { BotConfig } from './config';
+import { ceilDiv } from './core/amm';
 import { buildArbPlan } from './core/planner';
 import { detectOpportunities } from './core/detector';
 import type { PoolState } from './core/types';
 import { getWethPriceUsd, makeQuoteV3 } from './core/v3';
-import { ExecutionService } from './execution/executor';
+import { ExecutionService, type ExecutionResult } from './execution/executor';
 import { logger } from './logger';
 import { Notifier } from './ops/telegram';
 import { RiskManager } from './state/risk';
@@ -48,11 +60,21 @@ export class ArbEngine {
   private timer?: NodeJS.Timeout;
   private demoPoolCount = 0;
   private readonly lastExecutionAt = new Map<string, number>();
+  private readonly aiHistory = new AiHistory();
+  private readonly aiScorer: AiScorer;
+  private readonly aiDataset?: AiDataset;
+  private readonly persistence = new PersistenceTracker();
 
   constructor(private readonly config: BotConfig) {
     this.store = new Store(config.mode);
     this.risk = new RiskManager(config.strategy.dailyLossLimitUsd);
     this.notifier = new Notifier(config.telegram);
+    this.aiScorer = new AiScorer(config.ai, config.mode);
+    if (config.mode !== 'demo' && config.ai.featureLog) {
+      this.aiDataset = new AiDataset(config.mode, undefined, (error) => {
+        logger.warn({ error: errorMessage(error) }, 'AI dataset write failed');
+      });
+    }
   }
 
   async start(): Promise<void> {
@@ -168,6 +190,7 @@ export class ArbEngine {
       trades: this.store.tradeCount,
       paused: risk.paused,
       version: this.config.version,
+      ai: this.aiScorer.status,
       ...(this.config.executor ? { executor: this.config.executor } : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
     };
@@ -195,10 +218,19 @@ export class ArbEngine {
     const publicClient = this.publicClient;
     if (!publicClient || this.scanning || !this.running) return;
     this.scanning = true;
+    const quoteStartedAt = Date.now();
 
     try {
       const block = await publicClient.getBlockNumber();
-      await refreshPools(publicClient, this.pools, block);
+      const [, blockData] = await Promise.all([
+        refreshPools(publicClient, this.pools, block),
+        // Base fee is a feature, not a requirement. Never fail a scan for it.
+        publicClient.getBlock({ blockNumber: block }).catch(() => null),
+      ]);
+      const baseFeeGwei =
+        typeof blockData?.baseFeePerGas === 'bigint'
+          ? Number(blockData.baseFeePerGas) / 1e9
+          : null;
       this.lastBlock = block;
 
       if (Date.now() - this.lastPriceAt > 30_000) {
@@ -221,8 +253,18 @@ export class ArbEngine {
       const quoteToken = this.config.tokens[pair.quote];
       if (!baseToken || !quoteToken) throw new Error(`Missing token config for ${pair.label}`);
       if (this.lastPriceUsd <= 0) throw new Error('WETH reference price is unavailable');
+      this.aiHistory.recordPrice(this.lastPriceUsd);
 
       const quoteFn = makeQuoteV3(publicClient);
+
+      // Resolve the previous scan's persistence sample before detecting new
+      // candidates. These labels use only information available at this block.
+      const persistenceLabels = await this.persistence.resolveAll(
+        (pending) => this.requotePersistence(pending, quoteFn, block, baseToken),
+        block,
+      );
+      for (const label of persistenceLabels) this.aiDataset?.appendLabel(label);
+
       const opportunities = await detectOpportunities({
         pair,
         base: baseToken,
@@ -234,12 +276,33 @@ export class ArbEngine {
         gasCostUsd: this.config.strategy.gasCostUsd,
         preferredProvider: this.config.strategy.preferredProvider,
         blockNumber: block,
+        maxCandidates: this.config.ai.maxCandidates,
         quoteFn,
         debug: (message, meta) => logger.debug({ ...meta, message }, 'Detector'),
       });
 
       this.scans++;
       this.lastError = undefined;
+      const scanId = `${this.config.mode}-${this.scans}`;
+      const buildFeatures = this.aiScorer.enabled || this.aiDataset !== undefined;
+      const featuresById = new Map<string, AiFeaturesV1>();
+      const plans = new Map<string, ArbParams | null>();
+      const planFor = (opportunity: Opportunity): ArbParams | null => {
+        if (!plans.has(opportunity.id)) {
+          plans.set(
+            opportunity.id,
+            buildArbPlan({
+              opportunity,
+              baseToken,
+              quoteToken,
+              basePriceUsd: this.lastPriceUsd,
+              slippageBps: this.config.strategy.slippageBps,
+              gasCostUsd: this.config.strategy.gasCostUsd,
+            }),
+          );
+        }
+        return plans.get(opportunity.id) ?? null;
+      };
 
       for (const opportunity of opportunities) {
         this.store.addOpportunity(opportunity);
@@ -253,10 +316,106 @@ export class ArbEngine {
           },
           'Opportunity detected',
         );
+
+        if (!buildFeatures) continue;
+        try {
+          const features = buildAiFeatures({
+            opportunity,
+            pools: this.pools,
+            baseToken,
+            basePriceUsd: this.lastPriceUsd,
+            mode: this.config.mode,
+            scanId,
+            gasCostUsd: this.config.strategy.gasCostUsd,
+            slippageBps: this.config.strategy.slippageBps,
+            quoteStartedAt,
+            decisionBlock: block,
+            quoteBlock: block,
+            baseFeeGwei,
+            plan: planFor(opportunity),
+            now: Date.now(),
+            history: this.aiHistory,
+          });
+          featuresById.set(opportunity.id, features);
+          const score = this.aiScorer.score(features);
+          if (score) {
+            opportunity.ai = score;
+            this.store.updateOpportunity(opportunity.id, { ai: score });
+          }
+          this.aiDataset?.appendFeatures(features);
+          // Record after building features so spread statistics contain only
+          // observations that were available before this decision.
+          this.aiHistory.recordSpread(features.routeKey, features.spreadBps);
+        } catch (error) {
+          logger.warn(
+            { opportunityId: opportunity.id, error: errorMessage(error) },
+            'AI feature extraction failed',
+          );
+        }
       }
 
-      const best = opportunities[0];
-      if (best) await this.maybeExecute(best, baseToken, quoteToken);
+      const baseline = opportunities[0];
+      // Shadow mode never changes selection. Enforce mode can only reject a
+      // candidate or fall through to the next one; it cannot loosen any gate.
+      const selected = this.aiScorer.enforcing
+        ? opportunities.find((opportunity) => opportunity.ai?.decision === 'take')
+        : baseline;
+
+      if (this.aiDataset) {
+        for (const opportunity of persistenceSample(
+          opportunities,
+          this.config.ai.persistenceSample,
+          this.scans,
+        )) {
+          const features = featuresById.get(opportunity.id);
+          if (!features) continue;
+          this.persistence.add({
+            features,
+            opportunity,
+            minProfitUsd: this.config.strategy.minProfitUsd,
+            gasCostUsd: this.config.strategy.gasCostUsd,
+            score: opportunity.ai ?? null,
+          });
+        }
+
+        for (const opportunity of opportunities) {
+          const isSelected = selected?.id === opportunity.id;
+          const score = opportunity.ai;
+          const label: AiLabelsV1 = {
+            schemaVersion: 1,
+            opportunityId: opportunity.id,
+            mode: this.config.mode,
+            kind: 'policy',
+            selectedByPolicy: isSelected,
+            shadow: this.config.mode !== 'live',
+            decision: isSelected ? 'take' : 'skip',
+            reason: isSelected
+              ? 'selected'
+              : this.aiScorer.enforcing && score?.decision === 'skip'
+                ? 'ai_scorer'
+                : 'not_selected',
+            ...(score
+              ? {
+                  modelVersion: score.modelVersion,
+                  modelProbability: score.probability,
+                  modelExpectedNetUsd: score.expectedNetUsd,
+                }
+              : {}),
+            labelTs: Date.now(),
+          };
+          this.aiDataset.appendLabel(label);
+        }
+      }
+
+      if (selected) this.persistence.markSelected(selected.id);
+      if (baseline && selected?.id !== baseline.id && this.aiScorer.enforcing) {
+        this.store.updateOpportunity(baseline.id, {
+          status: 'skipped',
+          reason: 'ai_scorer',
+        });
+      }
+
+      if (selected) await this.maybeExecute(selected, planFor(selected));
     } catch (error) {
       this.lastError = errorMessage(error);
       logger.error({ error: this.lastError }, 'Scan failed');
@@ -267,8 +426,7 @@ export class ArbEngine {
 
   private async maybeExecute(
     opportunity: Opportunity,
-    baseToken: TokenInfo,
-    quoteToken: TokenInfo,
+    plan: ArbParams | null,
   ): Promise<void> {
     if (!this.execution) return;
 
@@ -291,14 +449,6 @@ export class ArbEngine {
       return;
     }
 
-    const plan = buildArbPlan({
-      opportunity,
-      baseToken,
-      quoteToken,
-      basePriceUsd: this.lastPriceUsd,
-      slippageBps: this.config.strategy.slippageBps,
-      gasCostUsd: this.config.strategy.gasCostUsd,
-    });
     if (!plan) {
       this.store.updateOpportunity(opportunity.id, {
         status: 'skipped',
@@ -309,6 +459,7 @@ export class ArbEngine {
 
     this.lastExecutionAt.set(key, Date.now());
     const result = await this.execution.execute(opportunity, plan, this.lastPriceUsd);
+    this.recordExecutionFeedback(opportunity, result);
     this.store.updateOpportunity(opportunity.id, {
       status: result.status,
       ...(result.trade?.txHash ? { txHash: result.trade.txHash } : {}),
@@ -318,6 +469,104 @@ export class ArbEngine {
           ? { reason: result.reason }
           : {}),
     });
+  }
+
+  private async requotePersistence(
+    pending: PendingPersistence,
+    quoteFn: ReturnType<typeof makeQuoteV3>,
+    block: bigint,
+    baseToken: TokenInfo,
+  ): Promise<number | null> {
+    const { opportunity } = pending;
+    const buyLeg = opportunity.legs[0];
+    const sellLeg = opportunity.legs[1];
+    if (!buyLeg || !sellLeg) return null;
+
+    const buyPool = this.pools.find((pool) => pool.id === buyLeg.poolId);
+    const sellPool = this.pools.find((pool) => pool.id === sellLeg.poolId);
+    if (!buyPool || !sellPool) return null;
+
+    const loan = BigInt(opportunity.loanAmount);
+    const first = await quoteFn(buyPool, buyLeg.tokenIn, buyLeg.tokenOut, loan, block);
+    if (first <= 0n) return null;
+    const final = await quoteFn(sellPool, sellLeg.tokenIn, sellLeg.tokenOut, first, block);
+    if (final <= 0n) return null;
+
+    const premium = ceilDiv(
+      loan * BigInt(PROVIDER_FEE_BPS[opportunity.provider]),
+      10_000n,
+    );
+    const netProfit = final - loan - premium;
+    return (Number(netProfit) / 10 ** baseToken.decimals) * this.lastPriceUsd;
+  }
+
+  private recordExecutionFeedback(opportunity: Opportunity, result: ExecutionResult): void {
+    const trade = result.trade;
+    const buyLeg = opportunity.legs[0];
+    const sellLeg = opportunity.legs[1];
+    if (!trade || !buyLeg || !sellLeg) return;
+
+    const routeKey = `${buyLeg.poolId}|${sellLeg.poolId}`;
+    const realizedNetUsd = trade.profitUsd - trade.gasCostUsd;
+    let outcome: RouteOutcomeKind | null = null;
+
+    if (this.config.mode === 'live') {
+      if (result.status === 'confirmed') outcome = 'confirmed';
+      else if (result.status === 'submitted') outcome = 'not_landed';
+      else if (result.status === 'reverted' && result.simulation === 'ok') outcome = 'reverted';
+      else if (result.status === 'reverted') outcome = 'sim_revert';
+    } else if (result.status === 'simulated') {
+      outcome = 'sim_ok';
+    } else if (result.status === 'reverted') {
+      outcome = 'sim_revert';
+    }
+
+    if (outcome) {
+      this.aiHistory.recordOutcome(routeKey, {
+        at: trade.createdAt,
+        ...(this.lastBlock !== undefined ? { block: this.lastBlock } : {}),
+        kind: outcome,
+        netUsd: realizedNetUsd,
+      });
+    }
+
+    if (!this.aiDataset) return;
+    const score = opportunity.ai;
+    const execution =
+      result.status === 'confirmed'
+        ? 'confirmed'
+        : result.status === 'submitted'
+          ? 'not_landed'
+          : result.status === 'reverted' && result.simulation === 'ok'
+            ? 'reverted'
+            : 'skipped';
+
+    const label: AiLabelsV1 = {
+      schemaVersion: 1,
+      opportunityId: opportunity.id,
+      mode: this.config.mode,
+      kind: this.config.mode === 'live' ? 'execution' : 'simulation',
+      simulation: result.simulation,
+      ...(this.config.mode === 'live' ? { execution } : {}),
+      realizedGrossProfitUsd: trade.profitUsd,
+      realizedGasUsd: trade.gasCostUsd,
+      realizedNetUsd,
+      selectedByPolicy: true,
+      shadow: this.config.mode !== 'live',
+      decision: 'take',
+      ...(score
+        ? {
+            modelVersion: score.modelVersion,
+            modelProbability: score.probability,
+            modelExpectedNetUsd: score.expectedNetUsd,
+          }
+        : {}),
+      ...(trade.error ?? result.reason
+        ? { error: (trade.error ?? result.reason)!.slice(0, 300) }
+        : {}),
+      labelTs: Date.now(),
+    };
+    this.aiDataset.appendLabel(label);
   }
 
   private async demoScan(): Promise<void> {

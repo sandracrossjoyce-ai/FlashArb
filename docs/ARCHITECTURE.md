@@ -20,7 +20,9 @@ shared/                  contracts/src/                bot/src/                 
                          │  └─ IAerodromeRouter      │  ├─ core/detector.ts       └─ lib/
                          ├─ test/                    │  ├─ core/planner.ts           ├─ api.ts
                          └─ script/                  │  └─ core/types.ts             ├─ use-dashboard.ts
-                                                     ├─ execution/executor.ts         └─ wagmi.ts
+                                                     ├─ ai/{features,persistence}.ts   └─ wagmi.ts
+                                                     ├─ ai/{model,scorer,dataset}.ts
+                                                     ├─ execution/executor.ts
                                                      ├─ state/{store,risk}.ts
                                                      ├─ api/server.ts
                                                      └─ ops/telegram.ts
@@ -35,6 +37,9 @@ ArbEngine.scan()
   ├─ getWethPriceUsd()         QuoterV2 WETH→USDC reference, cached 30 s
   ├─ detectOpportunities()     V3 quote ladder + refinement
   │    └─ returns Opportunity[] with both legs and expected profit
+  ├─ AI feature snapshot        pre-decision only; append JSONL when enabled
+  ├─ AI persistence resolver    re-quote last scan's sample at the same size
+  ├─ AI scorer                  shadow: log only; enforce: reject/rank candidates
   ├─ risk.canTrade()           daily loss, consecutive failures, manual pause
   ├─ per-route cooldown
   ├─ buildArbPlan()            slippage-adjusted minAmountOut, gas buffer, minProfit
@@ -92,7 +97,7 @@ Everything before `writeContract` is identical in `paper` mode. The only differe
 4. Pick the best size by net USD profit (after flash fee).
 5. Refine with 50/75/125/150% of the best size.
 6. Reject plans where `netProfitUsd <= MIN_PROFIT_USD + GAS_COST_USD`.
-7. Keep at most the two best opportunities per scan.
+7. Keep a bounded candidate set per scan (detector default two; bot default ten for AI scoring).
 
 `quoteV3` uses `QuoterV2.quoteExactInputSingle` via `simulateContract`, batched by viem. This returns exact amounts for the pool state at a block, including fee and tick-crossing effects.
 
@@ -111,6 +116,20 @@ QuoterV2 is exact and trivial to verify. Local tick math is faster but needs tic
 - Returns `null` if any check would produce an unenforceable plan.
 
 The planner uses the quoted amounts from detection, not a fresh quote. The simulation is the final gate.
+
+## AI opportunity scorer
+
+The AI path is deliberately outside the trusted execution core:
+
+1. `buildAiFeatures` captures only information known before execution: quote amounts, pool state, loan/gas economics, rolling prior route statistics, and time features. Bigints are serialized as strings.
+2. `AiDataset` appends mode-scoped JSONL to `runtime/ai/`. Demo data is excluded.
+3. `PersistenceTracker` samples candidates and re-quotes the same route and loan size on the next scan. The resulting `persisted` label is the first training target; unresolved quotes are not treated as failures.
+4. `ai/train_scorer.py` trains logistic regression offline with chronological splits and exports preprocessing statistics plus coefficients to JSON.
+5. `AiScorer` evaluates that JSON with pure TypeScript. `shadow` logs scores without changing selection. `enforce` may reject the highest-quoted candidate and fall through to another acceptable candidate.
+
+The scorer cannot alter loan size, slippage, routers, providers, or profit thresholds. The planner, risk manager, and executor contract remain deterministic gates. Model inference has no RPC, LLM, or Python dependency.
+
+Training and rollout details are in [../ai/README.md](../ai/README.md).
 
 ## Risk
 
@@ -151,3 +170,5 @@ Next.js App Router, one client page, server-side proxy:
 | WebSocket block subscription | React to new blocks, not timers | `chain/client.ts`, `engine.ts` |
 | Multi-pair configuration | More opportunities | `POOL_TARGETS`, detection loop |
 | Price oracle hardening | Manipulation-resistant USD values | Chainlink feeds, TWAP |
+| Gradient-boosted scorer | Nonlinear route/regime interactions | Offline trainer + ONNX/tree evaluator, after logistic baseline wins |
+| Read-only ops copilot | Explain incidents and daily PnL | Separate LLM sidecar with read-only API tools |

@@ -4,6 +4,16 @@ export type Hex = `0x${string}`;
 export type PoolKind = 'univ3' | 'univ2';
 export type ProviderName = 'aave' | 'morpho';
 export type BotMode = 'demo' | 'paper' | 'live';
+export type AiScorerMode = 'off' | 'shadow' | 'enforce';
+
+export interface AiOpportunityScore {
+  probability: number;
+  probabilityTarget: 'persisted' | 'simulated' | 'landed' | 'prior';
+  expectedNetUsd: number;
+  modelVersion: string;
+  decision: 'take' | 'skip';
+  shadow: boolean;
+}
 
 export type OpportunityStatus =
   | 'detected'
@@ -64,6 +74,7 @@ export interface Opportunity {
   txHash?: Hex;
   legs: RouteLeg[];
   reason?: string;
+  ai?: AiOpportunityScore;
 }
 
 export interface Trade {
@@ -111,6 +122,13 @@ export interface BotStatus {
   version: string;
   executor?: Address;
   lastError?: string;
+  ai?: {
+    scorerMode: AiScorerMode;
+    modelVersion: string;
+    featureLog: boolean;
+    enabled: boolean;
+    lastError?: string;
+  };
 }
 
 export interface PnlPoint {

@@ -15,6 +15,8 @@ export interface DetectInput {
   gasCostUsd: number;
   preferredProvider: ProviderName;
   blockNumber: bigint;
+  /** Number of candidates returned for AI scoring; execution still picks one. */
+  maxCandidates?: number;
   quoteFn: QuoteV3Fn;
   debug?: (message: string, meta?: Record<string, unknown>) => void;
 }
@@ -201,8 +203,9 @@ export async function detectOpportunities(input: DetectInput): Promise<Opportuni
     }
   }
 
+  const maxCandidates = Math.min(25, Math.max(1, Math.trunc(input.maxCandidates ?? 2)));
   return candidates
     .sort((a, b) => b.netProfitUsd - a.netProfitUsd)
-    .slice(0, 2)
+    .slice(0, maxCandidates)
     .map((candidate) => toOpportunity(input, candidate));
 }

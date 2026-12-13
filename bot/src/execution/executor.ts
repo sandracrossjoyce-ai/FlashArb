@@ -27,6 +27,8 @@ export interface ExecutionResult {
   trade?: Trade;
   status: OpportunityStatus;
   reason?: string;
+  /** Whether the pre-broadcast eth_call succeeded, for AI outcome labels. */
+  simulation: 'ok' | 'revert' | 'skipped';
 }
 
 function shortError(error: unknown): string {
@@ -119,7 +121,7 @@ export class ExecutionService {
         { pair: opportunity.pair, profitUsd: opportunity.expectedProfitUsd },
         'Paper simulation succeeded',
       );
-      return { trade, status: 'simulated' };
+      return { trade, status: 'simulated', simulation: 'ok' };
     } catch (error) {
       const message = shortError(error);
       logger.warn({ pair: opportunity.pair, error: message }, 'Paper simulation reverted');
@@ -138,6 +140,7 @@ export class ExecutionService {
     }
 
     let pendingHash: Hash | undefined;
+    let simulationOutcome: 'ok' | 'revert' = 'revert';
 
     try {
       const simulation = await publicClient.simulateContract({
@@ -147,6 +150,7 @@ export class ExecutionService {
         functionName: 'execute',
         args: [plan],
       });
+      simulationOutcome = 'ok';
 
       const gas =
         simulation.request.gas ??
@@ -224,7 +228,11 @@ export class ExecutionService {
         confirmed ? 'Arbitrage confirmed' : 'Arbitrage reverted',
       );
 
-      return { trade, status: confirmed ? 'confirmed' : 'reverted' };
+      return {
+        trade,
+        status: confirmed ? 'confirmed' : 'reverted',
+        simulation: simulationOutcome,
+      };
     } catch (error) {
       const message = shortError(error);
       logger.error({ pair: opportunity.pair, error: message }, 'Execution failed');
@@ -250,7 +258,12 @@ export class ExecutionService {
         await this.notifier.send(
           `Unresolved tx ${opportunity.pair}: ${pendingHash} — check Basescan before resuming`,
         );
-        return { trade, status: 'submitted', reason: trade.error };
+        return {
+          trade,
+          status: 'submitted',
+          reason: trade.error,
+          simulation: simulationOutcome,
+        };
       }
 
       const trade: Trade = {
@@ -268,7 +281,7 @@ export class ExecutionService {
       this.store.recordTrade(trade);
       this.risk.recordResult(0, false);
       await this.notifier.send(`Execution error ${opportunity.pair}: ${message.slice(0, 180)}`);
-      return { trade, status: 'reverted' };
+      return { trade, status: 'reverted', simulation: simulationOutcome };
     }
   }
 
@@ -276,9 +289,10 @@ export class ExecutionService {
     opportunity: Opportunity,
     status: 'reverted' | 'skipped',
     error: string,
+    simulation: 'ok' | 'revert' | 'skipped' = status === 'reverted' ? 'revert' : 'skipped',
   ): ExecutionResult {
     if (status === 'skipped') {
-      return { status, reason: error };
+      return { status, reason: error, simulation };
     }
 
     this.risk.recordResult(0, false);
@@ -295,7 +309,7 @@ export class ExecutionService {
       error,
     };
     this.store.recordTrade(trade);
-    return { trade, status };
+    return { trade, status, simulation };
   }
 
   private async resolveSimulationAccount(): Promise<Account | Address | undefined> {

@@ -50,6 +50,15 @@ The keeper is the hot key. Fund it with gas only. Never reuse the owner key as t
 - **Log leakage.** Logs include pair, profit, hashes, and errors. They do not include the private key. Avoid adding request bodies that might contain secrets.
 - **Persistence.** `runtime/store-<mode>.json` is plaintext. Do not put secrets in trade metadata.
 
+### AI scorer
+
+- **No authority over funds.** The scorer receives numeric features and returns a probability. It has no key, signer, RPC credentials, or network client. In `enforce` mode it can only reject/rank candidates; the planner, risk limits, slippage floors, and contract `minProfit` remain mandatory.
+- **Model artifact is trusted input.** `AI_MODEL_PATH` is parsed as data, never executed. Still treat it like configuration: review its version and validation metrics, keep it on a trusted local path, and do not load models supplied by untrusted parties.
+- **Fail closed for enforcement.** A missing or malformed model disables shadow scoring and prevents startup in enforce mode. Do not bypass this by silently reverting to live execution without the policy you intended to run.
+- **Training is offline.** Never auto-train and auto-enforce a model on the live host. Validate chronologically, run in shadow mode, and compare against the deterministic baseline first.
+- **Data leakage and selection bias.** Features must precede outcomes. Keep future quotes, eventual trade status, and post-decision route statistics out of feature rows. The trainer excludes unresolved labels rather than calling them failures.
+- **Dataset privacy.** `runtime/ai/*.jsonl` contains route, pool, profit, and timing metadata in plaintext. It contains no private keys by design; do not add credentials, RPC URLs with API keys, or Telegram tokens to feature/label records.
+
 ## Dependency audit
 
 Snapshot from 2026-12-12 (`npm audit`): **0 critical**, 15 high, 15 moderate, 1 low.
