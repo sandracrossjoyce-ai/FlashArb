@@ -1,5 +1,5 @@
 import type { Opportunity } from '@fla/shared';
-import { formatBps, formatUsd, shortHash, timeAgo } from '@fla/shared';
+import { PROVIDER_LABELS, formatBps, formatUsd, shortHash, timeAgo } from '@fla/shared';
 
 interface OpportunitiesTableProps {
   opportunities: Opportunity[];
@@ -55,7 +55,7 @@ export function OpportunitiesTable({ opportunities, now }: OpportunitiesTablePro
                   </td>
                   <td>
                     <span className={`pill provider-${opportunity.provider}`}>
-                      {opportunity.provider === 'aave' ? 'Aave V3' : 'Morpho'}
+                      {PROVIDER_LABELS[opportunity.provider]}
                     </span>
                   </td>
                   <td className="num">{formatUsd(opportunity.loanAmountUsd)}</td>

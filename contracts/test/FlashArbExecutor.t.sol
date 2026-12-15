@@ -68,6 +68,46 @@ contract MockMorpho {
     }
 }
 
+interface IBalancerFlashLoanReceiver {
+    function receiveFlashLoan(
+        address[] calldata tokens,
+        uint256[] calldata amounts,
+        uint256[] calldata feeAmounts,
+        bytes calldata userData
+    ) external;
+}
+
+contract MockBalancerVault {
+    using SafeERC20 for IERC20;
+
+    uint256 public feeBps = 0;
+
+    function setFeeBps(uint256 newFeeBps) external {
+        feeBps = newFeeBps;
+    }
+
+    function flashLoan(
+        address recipient,
+        address[] calldata tokens,
+        uint256[] calldata amounts,
+        bytes calldata userData
+    ) external {
+        require(tokens.length == 1 && amounts.length == 1, "one asset");
+        uint256 fee = (amounts[0] * feeBps) / 10_000;
+        uint256[] memory feeAmounts = new uint256[](1);
+        feeAmounts[0] = fee;
+
+        uint256 balanceBefore = IERC20(tokens[0]).balanceOf(address(this));
+        IERC20(tokens[0]).safeTransfer(recipient, amounts[0]);
+        IBalancerFlashLoanReceiver(recipient)
+            .receiveFlashLoan(tokens, amounts, feeAmounts, userData);
+        require(
+            IERC20(tokens[0]).balanceOf(address(this)) >= balanceBefore + fee,
+            "BAL#515"
+        );
+    }
+}
+
 contract MockUniswapV3Router {
     using SafeERC20 for IERC20;
 
@@ -159,6 +199,7 @@ contract FlashArbExecutorTest is Test {
     MockERC20 internal usdc;
     MockAavePool internal aave;
     MockMorpho internal morpho;
+    MockBalancerVault internal balancer;
     MockUniswapV3Router internal v3Router;
     MockUniswapV2Router internal v2Router;
     MockAerodromeRouter internal aerodromeRouter;
@@ -175,11 +216,12 @@ contract FlashArbExecutorTest is Test {
         usdc = new MockERC20("USD Coin", "USDC");
         aave = new MockAavePool();
         morpho = new MockMorpho();
+        balancer = new MockBalancerVault();
         v3Router = new MockUniswapV3Router();
         v2Router = new MockUniswapV2Router();
         aerodromeRouter = new MockAerodromeRouter();
 
-        executor = new FlashArbExecutor(address(aave), address(morpho));
+        executor = new FlashArbExecutor(address(aave), address(morpho), address(balancer));
         executor.setRouter(address(v3Router), true);
         executor.setRouter(address(v2Router), true);
         executor.setRouter(address(aerodromeRouter), true);
@@ -187,6 +229,7 @@ contract FlashArbExecutorTest is Test {
         // Liquidity for the flash loan providers and the mock venues.
         weth.mint(address(aave), 1_000_000e18);
         weth.mint(address(morpho), 1_000_000e18);
+        weth.mint(address(balancer), 1_000_000e18);
         weth.mint(address(v3Router), 1_000_000e18);
         usdc.mint(address(v3Router), 1_000_000e18);
         weth.mint(address(v2Router), 1_000_000e18);
@@ -267,6 +310,43 @@ contract FlashArbExecutorTest is Test {
         assertEq(weth.balanceOf(address(this)), ownerBefore + 20e18);
         assertEq(weth.balanceOf(address(morpho)), morphoBefore);
         assertEq(weth.balanceOf(address(executor)), 0);
+    }
+
+    function test_balancerArbitrageIsFeeFree() public {
+        uint256 ownerBefore = weth.balanceOf(address(this));
+        uint256 vaultBefore = weth.balanceOf(address(balancer));
+
+        executor.execute(_params(2, 0));
+
+        assertEq(weth.balanceOf(address(this)), ownerBefore + 20e18);
+        assertEq(weth.balanceOf(address(balancer)), vaultBefore);
+        assertEq(weth.balanceOf(address(executor)), 0);
+        assertEq(weth.allowance(address(executor), address(balancer)), 0);
+    }
+
+    function test_balancerPaysConfiguredFee() public {
+        balancer.setFeeBps(5);
+        uint256 ownerBefore = weth.balanceOf(address(this));
+        uint256 vaultBefore = weth.balanceOf(address(balancer));
+
+        executor.execute(_params(2, 0));
+
+        assertEq(weth.balanceOf(address(this)), ownerBefore + 19.5e18);
+        assertEq(weth.balanceOf(address(balancer)), vaultBefore + 0.5e18);
+        assertEq(weth.balanceOf(address(executor)), 0);
+        assertEq(weth.allowance(address(executor), address(balancer)), 0);
+    }
+
+    function test_revertsOnBalancerCallbackFromNonVault() public {
+        vm.expectRevert(FlashArbExecutor.NotFlashProvider.selector);
+        executor.receiveFlashLoan(
+            new address[](0), new uint256[](0), new uint256[](0), ""
+        );
+    }
+
+    function test_revertsOnUnknownProvider() public {
+        vm.expectRevert(FlashArbExecutor.InvalidProvider.selector);
+        executor.execute(_params(3, 0));
     }
 
     function test_v2RouteWorks() public {

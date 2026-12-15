@@ -2,8 +2,13 @@ import type { Address } from 'viem';
 import {
   BASE_ADDRESSES,
   ZERO_ADDRESS,
+  aerodromeFactoryAbi,
+  aerodromePoolAbi,
+  uniswapV2FactoryAbi,
+  uniswapV2PairAbi,
   uniswapV3FactoryAbi,
   uniswapV3PoolAbi,
+  type PoolKind,
   type TokenInfo,
 } from '@fla/shared';
 import type { BotConfig } from '../config';
@@ -42,7 +47,7 @@ async function readV3Pool(
   config: BotConfig,
 ): Promise<PoolState | null> {
   try {
-    const [token0, token1, fee, slot0, liquidity] = await Promise.all([
+    const [token0, token1, fee, tickSpacing, slot0, liquidity] = await Promise.all([
       client.readContract({
         address,
         abi: uniswapV3PoolAbi,
@@ -59,6 +64,12 @@ async function readV3Pool(
         address,
         abi: uniswapV3PoolAbi,
         functionName: 'fee',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: uniswapV3PoolAbi,
+        functionName: 'tickSpacing',
         blockNumber,
       }),
       client.readContract({
@@ -88,10 +99,12 @@ async function readV3Pool(
       token0Symbol,
       token1Symbol,
       fee,
-      label: `${token0Symbol}/${token1Symbol} ${(fee / 10_000).toFixed(2)}%`,
+      router: BASE_ADDRESSES.uniswapV3SwapRouter02,
+      label: `UniV3 ${token0Symbol}/${token1Symbol} ${(fee / 10_000).toFixed(2)}%`,
       pairId,
       sqrtPriceX96: slot0[0],
       tick: slot0[1],
+      tickSpacing,
       liquidity,
       updatedAt: Date.now(),
       blockNumber,
@@ -101,44 +114,238 @@ async function readV3Pool(
   }
 }
 
-/** Discover Uniswap V3 pools for every configured pair x fee tier. */
+async function readV2Pool(
+  client: BotPublicClient,
+  address: Address,
+  blockNumber: bigint,
+  config: BotConfig,
+): Promise<PoolState | null> {
+  try {
+    const [token0, token1, reserves] = await Promise.all([
+      client.readContract({
+        address,
+        abi: uniswapV2PairAbi,
+        functionName: 'token0',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: uniswapV2PairAbi,
+        functionName: 'token1',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: uniswapV2PairAbi,
+        functionName: 'getReserves',
+        blockNumber,
+      }),
+    ]);
+
+    const token0Symbol = symbolFor(token0, config.tokens);
+    const token1Symbol = symbolFor(token1, config.tokens);
+    const pairId = pairFor(token0, token1, config.tokens, config.pairs);
+
+    return {
+      id: address.toLowerCase(),
+      kind: 'univ2',
+      address,
+      token0,
+      token1,
+      token0Symbol,
+      token1Symbol,
+      fee: 3_000,
+      router: BASE_ADDRESSES.sushiV2Router,
+      label: `SushiV2 ${token0Symbol}/${token1Symbol} 0.30%`,
+      pairId,
+      reserve0: reserves[0],
+      reserve1: reserves[1],
+      updatedAt: Date.now(),
+      blockNumber,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readAerodromePool(
+  client: BotPublicClient,
+  address: Address,
+  expectedStable: boolean,
+  blockNumber: bigint,
+  config: BotConfig,
+): Promise<PoolState | null> {
+  try {
+    const [token0, token1, stable, reserves] = await Promise.all([
+      client.readContract({
+        address,
+        abi: aerodromePoolAbi,
+        functionName: 'token0',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: aerodromePoolAbi,
+        functionName: 'token1',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: aerodromePoolAbi,
+        functionName: 'stable',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: aerodromePoolAbi,
+        functionName: 'getReserves',
+        blockNumber,
+      }),
+    ]);
+
+    let feeBps = stable ? 5 : 30;
+    try {
+      const feeRaw = await client.readContract({
+        address: BASE_ADDRESSES.aerodromeFactory,
+        abi: aerodromeFactoryAbi,
+        functionName: 'getFee',
+        args: [address, stable],
+        blockNumber,
+      });
+      const parsed = Number(feeRaw);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed < 10_000) {
+        feeBps = parsed;
+      }
+    } catch {
+      // Keep default Aerodrome fee tier if getFee is unavailable.
+    }
+
+    const token0Symbol = symbolFor(token0, config.tokens);
+    const token1Symbol = symbolFor(token1, config.tokens);
+    const pairId = pairFor(token0, token1, config.tokens, config.pairs);
+
+    return {
+      id: address.toLowerCase(),
+      kind: 'aerodrome',
+      address,
+      token0,
+      token1,
+      token0Symbol,
+      token1Symbol,
+      fee: feeBps * 100,
+      stable: stable ?? expectedStable,
+      factory: BASE_ADDRESSES.aerodromeFactory,
+      router: BASE_ADDRESSES.aerodromeRouter,
+      label: `Aero ${stable ? 'stable' : 'vol'} ${token0Symbol}/${token1Symbol} ${(feeBps / 100).toFixed(2)}%`,
+      pairId,
+      reserve0: reserves[0],
+      reserve1: reserves[1],
+      updatedAt: Date.now(),
+      blockNumber,
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface DiscoveredTarget {
+  kind: PoolKind;
+  address: Address;
+  stable?: boolean;
+}
+
+/** Discover Uniswap V3, Sushi V2, and Aerodrome pools for every configured pair. */
 export async function discoverPools(
   client: BotPublicClient,
   config: BotConfig,
   blockNumber: bigint,
 ): Promise<PoolState[]> {
-  const discovered: Address[] = [];
+  const discovered = new Map<string, DiscoveredTarget>();
+
+  const register = (kind: PoolKind, address: Address, stable?: boolean): void => {
+    if (address === ZERO_ADDRESS) return;
+    const key = address.toLowerCase();
+    if (!discovered.has(key)) {
+      discovered.set(key, { kind, address, ...(stable !== undefined ? { stable } : {}) });
+    }
+  };
 
   for (const pair of config.pairs) {
     const base = config.tokens[pair.base];
     const quote = config.tokens[pair.quote];
     if (!base || !quote) continue;
 
-    for (const fee of config.strategy.feeTiers) {
-      try {
-        const pool = await client.readContract({
-          address: BASE_ADDRESSES.uniswapV3Factory,
-          abi: uniswapV3FactoryAbi,
-          functionName: 'getPool',
-          args: [base.address, quote.address, fee],
-          blockNumber,
-        });
-        if (pool !== ZERO_ADDRESS) discovered.push(pool);
-      } catch {
-        // A missing fee tier should not stop discovery of the others.
-      }
-    }
+    const feeTiers =
+      pair.univ3FeeTiers.length > 0 ? pair.univ3FeeTiers : config.strategy.feeTiers;
+
+    await Promise.all([
+      ...feeTiers.map(async (fee) => {
+        try {
+          const pool = await client.readContract({
+            address: BASE_ADDRESSES.uniswapV3Factory,
+            abi: uniswapV3FactoryAbi,
+            functionName: 'getPool',
+            args: [base.address, quote.address, fee],
+            blockNumber,
+          });
+          register('univ3', pool);
+        } catch {
+          // A missing fee tier should not stop discovery of the others.
+        }
+      }),
+      (async () => {
+        try {
+          const pool = await client.readContract({
+            address: BASE_ADDRESSES.sushiV2Factory,
+            abi: uniswapV2FactoryAbi,
+            functionName: 'getPair',
+            args: [base.address, quote.address],
+            blockNumber,
+          });
+          register('univ2', pool);
+        } catch {
+          // Ignore unavailable Sushi V2 pair.
+        }
+      })(),
+      ...(pair.stable ? [false, true] : [false]).map(async (stable) => {
+        try {
+          const pool = await client.readContract({
+            address: BASE_ADDRESSES.aerodromeFactory,
+            abi: aerodromeFactoryAbi,
+            functionName: 'getPool',
+            args: [base.address, quote.address, stable],
+            blockNumber,
+          });
+          register('aerodrome', pool, stable);
+        } catch {
+          // Ignore unavailable Aerodrome pool.
+        }
+      }),
+    ]);
   }
 
-  const unique = [...new Set(discovered.map((address) => address.toLowerCase()))] as Address[];
   const pools = await Promise.all(
-    unique.map((address) => readV3Pool(client, address, blockNumber, config)),
+    [...discovered.values()].map((target) => {
+      if (target.kind === 'univ3') {
+        return readV3Pool(client, target.address, blockNumber, config);
+      }
+      if (target.kind === 'univ2') {
+        return readV2Pool(client, target.address, blockNumber, config);
+      }
+      return readAerodromePool(
+        client,
+        target.address,
+        target.stable ?? false,
+        blockNumber,
+        config,
+      );
+    }),
   );
 
   return pools.filter((pool): pool is PoolState => pool !== null);
 }
 
-/** Refresh slot0/liquidity for all known pools in one multicall. */
+/** Refresh slot0/liquidity (V3) and reserves (V2/Aerodrome) in one multicall. */
 export async function refreshPools(
   client: BotPublicClient,
   pools: PoolState[],
@@ -146,18 +353,36 @@ export async function refreshPools(
 ): Promise<void> {
   if (pools.length === 0) return;
 
-  const contracts = pools.flatMap((pool) => [
-    {
-      address: pool.address,
-      abi: uniswapV3PoolAbi,
-      functionName: 'slot0' as const,
-    },
-    {
-      address: pool.address,
-      abi: uniswapV3PoolAbi,
-      functionName: 'liquidity' as const,
-    },
-  ]);
+  type ContractCall =
+    | { address: Address; abi: typeof uniswapV3PoolAbi; functionName: 'slot0' | 'liquidity' }
+    | { address: Address; abi: typeof uniswapV2PairAbi; functionName: 'getReserves' }
+    | { address: Address; abi: typeof aerodromePoolAbi; functionName: 'getReserves' };
+
+  const contracts: ContractCall[] = [];
+  const slots: Array<{ pool: PoolState; kind: PoolKind; index: number }> = [];
+
+  for (const pool of pools) {
+    const index = contracts.length;
+    slots.push({ pool, kind: pool.kind, index });
+    if (pool.kind === 'univ3') {
+      contracts.push(
+        { address: pool.address, abi: uniswapV3PoolAbi, functionName: 'slot0' },
+        { address: pool.address, abi: uniswapV3PoolAbi, functionName: 'liquidity' },
+      );
+    } else if (pool.kind === 'univ2') {
+      contracts.push({
+        address: pool.address,
+        abi: uniswapV2PairAbi,
+        functionName: 'getReserves',
+      });
+    } else {
+      contracts.push({
+        address: pool.address,
+        abi: aerodromePoolAbi,
+        functionName: 'getReserves',
+      });
+    }
+  }
 
   try {
     const results = await client.multicall({
@@ -166,31 +391,41 @@ export async function refreshPools(
       allowFailure: true,
     });
 
-    pools.forEach((pool, index) => {
-      const slot0Result = results[index * 2];
-      const liquidityResult = results[index * 2 + 1];
+    const now = Date.now();
+    for (const slot of slots) {
+      if (slot.kind === 'univ3') {
+        const slot0Result = results[slot.index];
+        const liquidityResult = results[slot.index + 1];
 
-      if (slot0Result?.status === 'success') {
-        const slot0 = slot0Result.result as readonly [
-          bigint,
-          number,
-          number,
-          number,
-          number,
-          number,
-          boolean,
-        ];
-        pool.sqrtPriceX96 = slot0[0];
-        pool.tick = slot0[1];
+        if (slot0Result?.status === 'success') {
+          const slot0 = slot0Result.result as readonly [
+            bigint,
+            number,
+            number,
+            number,
+            number,
+            number,
+            boolean,
+          ];
+          slot.pool.sqrtPriceX96 = slot0[0];
+          slot.pool.tick = slot0[1];
+        }
+
+        if (liquidityResult?.status === 'success') {
+          slot.pool.liquidity = liquidityResult.result as bigint;
+        }
+      } else {
+        const reservesResult = results[slot.index];
+        if (reservesResult?.status === 'success') {
+          const reserves = reservesResult.result as readonly [bigint, bigint, bigint | number];
+          slot.pool.reserve0 = reserves[0];
+          slot.pool.reserve1 = reserves[1];
+        }
       }
 
-      if (liquidityResult?.status === 'success') {
-        pool.liquidity = liquidityResult.result as bigint;
-      }
-
-      pool.updatedAt = Date.now();
-      pool.blockNumber = blockNumber;
-    });
+      slot.pool.updatedAt = now;
+      slot.pool.blockNumber = blockNumber;
+    }
   } catch {
     // Keep the previous state; the next scan will retry.
   }

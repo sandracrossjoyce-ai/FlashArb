@@ -20,17 +20,26 @@ export const ZERO_ADDRESS: Address = '0x0000000000000000000000000000000000000000
 export const BASE_ADDRESSES = {
   weth: '0x4200000000000000000000000000000000000006',
   usdc: '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913',
+  cbBtc: '0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf',
+  aero: '0x940181a94A35A4569E4529A3CDfB74e38FD98631',
+  cbEth: '0x2Ae3F1Ec7F1F5012CFEab0185bfc7aa3cf0DEc22',
+  wstEth: '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452',
+  weEth: '0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A',
+  eurc: '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42',
   aavePool: '0xA238Dd80C259a72e81d7e4664a9801593F98d1c5',
   morpho: '0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb',
+  balancerVault: '0xBA12222222228d8Ba445958a75a0704d566BF2C8',
   uniswapV3Factory: '0x33128a8fC17869897dcE68Ed026d694621f6FDfD',
   uniswapV3SwapRouter02: '0x2626664c2603336E57B271c5C0b26F421741e481',
   uniswapV3QuoterV2: '0x3d4e44Eb1374240CE5F1B871ab261CD16335B76a',
+  sushiV2Factory: '0x71524B4f93c58fcbF659783284E38825f0622859',
   sushiV2Router: '0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891',
+  aerodromeFactory: '0x420DD381b31aEf6683db6B902084cB0FFECe40Da',
   aerodromeRouter: '0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43',
   multicall3: '0xcA11bde05977b3631167028862bE2a173976CA11',
 } as const satisfies Record<string, Address>;
 
-export const BASE_TOKENS: Record<'WETH' | 'USDC', TokenInfo> = {
+export const BASE_TOKENS = {
   WETH: {
     address: BASE_ADDRESSES.weth,
     symbol: 'WETH',
@@ -41,19 +50,125 @@ export const BASE_TOKENS: Record<'WETH' | 'USDC', TokenInfo> = {
     symbol: 'USDC',
     decimals: 6,
   },
-};
+  CBBTC: {
+    address: BASE_ADDRESSES.cbBtc,
+    symbol: 'cbBTC',
+    decimals: 8,
+  },
+  AERO: {
+    address: BASE_ADDRESSES.aero,
+    symbol: 'AERO',
+    decimals: 18,
+  },
+  CBETH: {
+    address: BASE_ADDRESSES.cbEth,
+    symbol: 'cbETH',
+    decimals: 18,
+  },
+  WSTETH: {
+    address: BASE_ADDRESSES.wstEth,
+    symbol: 'wstETH',
+    decimals: 18,
+  },
+  WEETH: {
+    address: BASE_ADDRESSES.weEth,
+    symbol: 'weETH',
+    decimals: 18,
+  },
+  EURC: {
+    address: BASE_ADDRESSES.eurc,
+    symbol: 'EURC',
+    decimals: 6,
+  },
+} as const satisfies Record<string, TokenInfo>;
 
-export const WETH_USDC_PAIR = {
+export type BaseTokenSymbol = keyof typeof BASE_TOKENS;
+
+/**
+ * A tradable pair. `base` is the borrowed asset; `quote` is the USD leg used
+ * for sizing and profit accounting. Add pairs here, then select them with the
+ * bot's PAIRS env var (comma-separated ids).
+ */
+export interface PairTarget {
+  id: string;
+  label: string;
+  base: BaseTokenSymbol;
+  quote: BaseTokenSymbol;
+  univ3FeeTiers: number[];
+  /** True only for pegged/stablecoin pairs where Aerodrome stable curves apply. */
+  stable?: boolean;
+}
+
+export const WETH_USDC_PAIR: PairTarget = {
   id: 'weth-usdc',
   label: 'WETH/USDC',
-  base: 'WETH' as const,
-  quote: 'USDC' as const,
+  base: 'WETH',
+  quote: 'USDC',
   univ3FeeTiers: [100, 500, 3000, 10000],
 };
 
-export const POOL_TARGETS = [WETH_USDC_PAIR];
+export const CBBTC_USDC_PAIR: PairTarget = {
+  id: 'cbbtc-usdc',
+  label: 'cbBTC/USDC',
+  base: 'CBBTC',
+  quote: 'USDC',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const AERO_USDC_PAIR: PairTarget = {
+  id: 'aero-usdc',
+  label: 'AERO/USDC',
+  base: 'AERO',
+  quote: 'USDC',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const CBETH_USDC_PAIR: PairTarget = {
+  id: 'cbeth-usdc',
+  label: 'cbETH/USDC',
+  base: 'CBETH',
+  quote: 'USDC',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const WSTETH_USDC_PAIR: PairTarget = {
+  id: 'wsteth-usdc',
+  label: 'wstETH/USDC',
+  base: 'WSTETH',
+  quote: 'USDC',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const WEETH_USDC_PAIR: PairTarget = {
+  id: 'weeth-usdc',
+  label: 'weETH/USDC',
+  base: 'WEETH',
+  quote: 'USDC',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const EURC_USDC_PAIR: PairTarget = {
+  id: 'eurc-usdc',
+  label: 'EURC/USDC',
+  base: 'EURC',
+  quote: 'USDC',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const POOL_TARGETS: PairTarget[] = [
+  WETH_USDC_PAIR,
+  CBBTC_USDC_PAIR,
+  AERO_USDC_PAIR,
+  CBETH_USDC_PAIR,
+  WSTETH_USDC_PAIR,
+  WEETH_USDC_PAIR,
+  EURC_USDC_PAIR,
+];
+
+export const DEFAULT_PAIR_ID = WETH_USDC_PAIR.id;
 
 export const AAVE_FLASH_FEE_BPS = 5n;
 export const MORPHO_FLASH_FEE_BPS = 0n;
+export const BALANCER_FLASH_FEE_BPS = 0n;
 
 export const BASESCAN_URL = 'https://basescan.org';

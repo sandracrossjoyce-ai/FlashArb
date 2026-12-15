@@ -1,8 +1,17 @@
 # Offline AI scorer training
 
-This directory contains the **offline** training side of the opportunity scorer. The bot itself never imports Python, calls an LLM, or loads a native ML runtime. It evaluates the exported logistic-regression model with pure TypeScript (`bot/src/ai/model.ts`).
+This directory contains the **offline** training side of the opportunity scorer. The bot itself never imports Python, calls an LLM, or loads a native ML runtime. It supports two exported model families and evaluates both with pure TypeScript (`bot/src/ai/model.ts`): L2 logistic regression (schema v1) and gradient-boosted trees (schema v2).
 
 The model is advisory infrastructure, not a profit guarantee. It learns from your own observed routes and market conditions; a different RPC, executor, latency profile, or market regime can invalidate it.
+
+## Model families
+
+| `--algo` | Export | When to use |
+| --- | --- | --- |
+| `logreg` (default) | Schema v1 coefficients | Baseline: small datasets, interpretable weights, fastest to validate |
+| `gbdt` | Schema v2 tree ensemble | Nonlinear route/regime interactions after the baseline has enough labeled rows |
+
+Both families use the same design matrix (median fill + standardization for numerics, one-hot categories with rare-value grouping), chronological splits, balanced class weights, and optional Platt calibration. GBDT is not automatically better: train it on the same data, compare the held-out metrics and policy, and keep it in shadow mode until it beats the deterministic rule.
 
 ## 1. Collect data
 
@@ -55,13 +64,27 @@ python ai/train_scorer.py \
 Or, with your default `python` environment configured:
 
 ```bash
-npm run ai:train
+npm run ai:train          # logistic baseline
+```
+
+Train the nonlinear model on the same data:
+
+```bash
+python ai/train_scorer.py \
+  --features runtime/ai/features-paper.jsonl \
+  --labels runtime/ai/labels-paper.jsonl \
+  --algo gbdt \
+  --trees 200 \
+  --max-depth 3 \
+  --learning-rate 0.05 \
+  --out models/scorer-gbdt.json
 ```
 
 Outputs:
 
-- `models/scorer-v1.json` — coefficients, preprocessing statistics, category weights, and a suggested threshold.
-- `models/scorer-v1.metrics.json` — row counts, held-out classification metrics, and a policy comparison against the current highest-quoted-profit rule.
+- `models/scorer-v1.json` — logistic coefficients, preprocessing statistics, category weights, and a suggested threshold.
+- `models/scorer-gbdt.json` — flattened tree nodes, base score, learning rate, preprocessing metadata, and an optional Platt calibration transform.
+- `models/*.metrics.json` — row counts, held-out classification metrics, and a policy comparison against the current highest-quoted-profit rule.
 
 The trainer:
 
@@ -69,8 +92,8 @@ The trainer:
 2. Sorts by decision time and uses chronological train/calibration/validation splits.
 3. Fills missing numeric values with training medians and standardizes using training statistics.
 4. One-hot encodes route/provider categories, grouping rare categories into `other`.
-5. Fits L2 logistic regression with balanced class weights.
-6. Fits Platt scaling on the chronological calibration slice and folds it back into the linear coefficients.
+5. Fits the selected family with balanced class weights: L2 logistic regression, or gradient-boosted trees.
+6. Fits Platt scaling on the chronological calibration slice. For logistic, it folds into the coefficients; for GBDT, it is exported alongside the trees.
 7. Selects a probability threshold on calibration data, then reports performance on untouched validation data.
 
 **Do not use a random train/test split.** Nearby arbitrage observations are correlated; random splitting leaks the future and flatters the model.
@@ -90,7 +113,7 @@ For the first two targets, the policy comparison treats the label as a success p
 ```bash
 # .env
 AI_SCORER_MODE=shadow
-AI_MODEL_PATH=./models/scorer-v1.json
+AI_MODEL_PATH=./models/scorer-v1.json   # or ./models/scorer-gbdt.json
 AI_MIN_PROBABILITY=0.55        # start with the trainer's suggested threshold
 AI_MIN_EXPECTED_NET_USD=0.25
 ```
@@ -120,7 +143,7 @@ A missing or invalid model disables shadow scoring. In enforce mode it fails sta
 
 - Features are captured before execution. Later blocks and eventual outcomes belong only in labels.
 - Rolling route statistics are read before the current outcome is recorded.
-- Demo data is synthetic and is neither logged nor scored.
+- Paper and live runs write separate mode-scoped files. Every row comes from a real chain scan; there is no synthetic data path.
 - Only a bounded, rotating sample is persistence-labelled. This is cheaper than re-quoting every route, but it is still a sample; document sampling when comparing runs.
 - Candidates below the detector's deterministic profit gate are not currently logged. The first model therefore learns **which above-gate candidates persist**, not whether every sub-gate quote should be traded.
 - Model artifacts are gitignored. Record the dataset range, config, code revision, and metrics alongside any model you deploy.
@@ -131,7 +154,13 @@ A missing or invalid model disables shadow scoring. In enforce mode it fails sta
 --min-rows 120             Minimum labeled examples (default)
 --min-category-count 20    Frequency required for a dedicated category weight
 --min-expected-net 0.25    EV floor used by threshold search and policy comparison
---C 1.0                    Inverse L2 regularization strength
+--C 1.0                    Inverse L2 regularization strength (logreg)
+--algo logreg|gbdt          Model family; logreg exports schema v1, gbdt schema v2
+--trees 200                GBDT boosting rounds
+--max-depth 3              GBDT maximum tree depth
+--learning-rate 0.05       GBDT shrinkage
+--min-samples-leaf 20      GBDT minimum samples per leaf
+--subsample 1.0            GBDT row sampling fraction
 --no-calibrate             Skip Platt scaling and use an 80/20 chronological split
 --metrics-out PATH         Override the metrics JSON destination
 ```

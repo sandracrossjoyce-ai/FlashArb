@@ -8,7 +8,7 @@ import { FlashArbExecutor } from "../src/FlashArbExecutor.sol";
  * Deploy the executor and configure the Base allowlist.
  *
  * Required env:
- *   PRIVATE_KEY, AAVE_POOL, MORPHO, UNISWAP_V3_ROUTER, SUSHI_V2_ROUTER, AERODROME_ROUTER
+ *   PRIVATE_KEY, AAVE_POOL, MORPHO, BALANCER_VAULT, UNISWAP_V3_ROUTER, SUSHI_V2_ROUTER, AERODROME_ROUTER
  * Optional:
  *   OWNER, KEEPER
  *
@@ -19,6 +19,7 @@ contract Deploy is Script {
     function run() external returns (FlashArbExecutor executor) {
         address aavePool = vm.envAddress("AAVE_POOL");
         address morpho = vm.envAddress("MORPHO");
+        address balancerVault = vm.envAddress("BALANCER_VAULT");
         address uniswapV3Router = vm.envAddress("UNISWAP_V3_ROUTER");
         address sushiRouter = vm.envAddress("SUSHI_V2_ROUTER");
         address aerodromeRouter = vm.envAddress("AERODROME_ROUTER");
@@ -30,7 +31,7 @@ contract Deploy is Script {
 
         vm.startBroadcast(privateKey);
 
-        executor = new FlashArbExecutor(aavePool, morpho);
+        executor = new FlashArbExecutor(aavePool, morpho, balancerVault);
         executor.setRouter(uniswapV3Router, true);
         executor.setRouter(sushiRouter, true);
         executor.setRouter(aerodromeRouter, true);
@@ -48,5 +49,6 @@ contract Deploy is Script {
         console2.log("Keeper:", keeper);
         console2.log("Aave pool:", aavePool);
         console2.log("Morpho:", morpho);
+        console2.log("Balancer vault:", balancerVault);
     }
 }

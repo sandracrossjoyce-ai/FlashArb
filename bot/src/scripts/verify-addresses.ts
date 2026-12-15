@@ -1,4 +1,4 @@
-import 'dotenv/config';
+import '../env';
 
 import { createPublicClient, http } from 'viem';
 import { base } from 'viem/chains';

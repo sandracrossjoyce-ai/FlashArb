@@ -66,6 +66,7 @@ export class ExecutionService {
     opportunity: Opportunity,
     plan: ArbParams,
     basePriceUsd: number,
+    ethPriceUsd: number = basePriceUsd,
   ): Promise<ExecutionResult> {
     if (!this.config.executor) {
       return this.recordPaperResult(
@@ -79,7 +80,7 @@ export class ExecutionService {
       return this.simulateOnly(opportunity, plan, basePriceUsd);
     }
 
-    return this.executeLive(opportunity, plan, basePriceUsd);
+    return this.executeLive(opportunity, plan, basePriceUsd, ethPriceUsd);
   }
 
   private async simulateOnly(
@@ -133,6 +134,7 @@ export class ExecutionService {
     opportunity: Opportunity,
     plan: ArbParams,
     basePriceUsd: number,
+    ethPriceUsd: number,
   ): Promise<ExecutionResult> {
     const { publicClient, wallet, account } = this.clients;
     if (!wallet || !account) {
@@ -190,7 +192,7 @@ export class ExecutionService {
       const profitUsd = Number(formatUnits(profitRaw, decimals)) * basePriceUsd;
 
       const gasCostWei = receipt.gasUsed * (receipt.effectiveGasPrice ?? 0n);
-      const gasCostUsd = Number(formatEther(gasCostWei)) * basePriceUsd;
+      const gasCostUsd = Number(formatEther(gasCostWei)) * ethPriceUsd;
 
       const confirmed = receipt.status === 'success';
       const trade: Trade = {

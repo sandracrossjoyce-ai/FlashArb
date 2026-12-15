@@ -1,8 +1,16 @@
-import 'dotenv/config';
+import './env';
 
 import { isAddress, getAddress, type Address, type Hex } from 'viem';
-import type { AiScorerMode, BotMode, ProviderName } from '@fla/shared';
-import { BASE_ADDRESSES, BASE_CHAIN_ID, BASE_CHAIN, BASE_TOKENS, POOL_TARGETS } from '@fla/shared';
+import type { AiScorerMode, BotMode, PairTarget, ProviderName } from '@fla/shared';
+import {
+  BASE_ADDRESSES,
+  BASE_CHAIN_ID,
+  BASE_CHAIN,
+  BASE_TOKENS,
+  DEFAULT_PAIR_ID,
+  POOL_TARGETS,
+  PROVIDER_LABELS,
+} from '@fla/shared';
 
 export interface BotConfig {
   mode: BotMode;
@@ -22,6 +30,8 @@ export interface BotConfig {
     gasCostUsd: number;
     slippageBps: number;
     scanIntervalMs: number;
+    minScanIntervalMs: number;
+    localQuotesOnly: boolean;
     cooldownMs: number;
     dailyLossLimitUsd: number;
     preferredProvider: ProviderName;
@@ -39,13 +49,15 @@ export interface BotConfig {
   executor?: Address;
   privateKey?: Hex;
   profitRecipient?: Address;
+  databaseUrl?: string;
+  redisUrl?: string;
   telegram?: {
     token: string;
     chatId: string;
   };
   addresses: typeof BASE_ADDRESSES;
   tokens: typeof BASE_TOKENS;
-  pairs: typeof POOL_TARGETS;
+  pairs: PairTarget[];
   version: string;
 }
 
@@ -111,23 +123,55 @@ function parseFeeTiers(value: string | undefined): number[] {
   return tiers.length > 0 ? [...new Set(tiers)] : fallback;
 }
 
+function parsePairs(): PairTarget[] {
+  const byId = new Map(POOL_TARGETS.map((pair) => [pair.id.toLowerCase(), pair]));
+  const value = env('PAIRS');
+
+  if (value === undefined) {
+    const fallback = byId.get(DEFAULT_PAIR_ID);
+    if (!fallback) throw new Error(`Default pair "${DEFAULT_PAIR_ID}" is not registered`);
+    return [fallback];
+  }
+
+  const selected = new Map<string, PairTarget>();
+  for (const part of value.split(',')) {
+    const id = part.trim().toLowerCase();
+    if (id.length === 0) continue;
+    const pair = byId.get(id);
+    if (!pair) {
+      throw new Error(
+        `PAIRS contains unknown pair "${id}". Available: ${[...byId.keys()].join(', ')}`,
+      );
+    }
+    selected.set(pair.id, pair);
+  }
+
+  if (selected.size === 0) throw new Error('PAIRS must select at least one pair');
+  return [...selected.values()];
+}
+
 function parseMode(): BotMode {
-  const value = env('BOT_MODE') ?? 'demo';
-  if (value === 'demo' || value === 'paper' || value === 'live') return value;
-  throw new Error('BOT_MODE must be one of: demo, paper, live');
+  const value = env('BOT_MODE') ?? 'live';
+  if (value === 'paper' || value === 'live') return value;
+  throw new Error(
+    `BOT_MODE must be one of: paper, live (demo mode has been removed), received "${value}"`,
+  );
 }
 
 export function loadConfig(): BotConfig {
   const mode = parseMode();
+  const pairs = parsePairs();
   const rpcUrl = env('RPC_URL');
   const wsUrl = env('WS_URL');
   const executor = address('EXECUTOR_ADDRESS');
   const privateKeyValue = privateKey();
+  const databaseUrl = env('DATABASE_URL');
+  const redisUrl = env('REDIS_URL');
   const adminToken = env('ADMIN_TOKEN');
   const telegramToken = env('TELEGRAM_BOT_TOKEN');
   const telegramChat = env('TELEGRAM_CHAT_ID');
 
-  if (mode !== 'demo' && rpcUrl === undefined) {
+  if (rpcUrl === undefined) {
     throw new Error(`RPC_URL is required when BOT_MODE=${mode}`);
   }
   if (mode === 'live') {
@@ -139,8 +183,8 @@ export function loadConfig(): BotConfig {
   }
 
   const preferred = env('PREFERRED_PROVIDER') ?? 'aave';
-  if (preferred !== 'aave' && preferred !== 'morpho') {
-    throw new Error('PREFERRED_PROVIDER must be "aave" or "morpho"');
+  if (!(preferred in PROVIDER_LABELS)) {
+    throw new Error('PREFERRED_PROVIDER must be one of: aave, morpho, balancer');
   }
 
   const aiScorerMode = parseAiMode();
@@ -180,9 +224,11 @@ export function loadConfig(): BotConfig {
       gasCostUsd: num('GAS_COST_USD', 0.05),
       slippageBps: int('SLIPPAGE_BPS', 30),
       scanIntervalMs: Math.max(1_000, int('SCAN_INTERVAL_MS', 4_000)),
+      minScanIntervalMs: Math.max(0, int('SCAN_MIN_INTERVAL_MS', 0)),
+      localQuotesOnly: bool('LOCAL_QUOTES_ONLY', false),
       cooldownMs: Math.max(1, int('COOLDOWN_SECONDS', 20)) * 1_000,
       dailyLossLimitUsd: num('DAILY_LOSS_LIMIT_USD', 25),
-      preferredProvider: preferred,
+      preferredProvider: preferred as ProviderName,
       feeTiers: parseFeeTiers(env('UNIV3_FEE_TIERS')),
     },
     ai: {
@@ -197,13 +243,15 @@ export function loadConfig(): BotConfig {
     executor,
     privateKey: privateKeyValue,
     profitRecipient: address('PROFIT_RECIPIENT'),
+    databaseUrl,
+    redisUrl,
     telegram:
       telegramToken !== undefined && telegramChat !== undefined
         ? { token: telegramToken, chatId: telegramChat }
         : undefined,
     addresses: BASE_ADDRESSES,
     tokens: BASE_TOKENS,
-    pairs: POOL_TARGETS,
+    pairs,
     version: '0.1.0',
   };
 }

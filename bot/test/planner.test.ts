@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { Opportunity } from '@fla/shared';
+import { BASE_ADDRESSES, SWAP_KIND, ZERO_ADDRESS, type Opportunity } from '@fla/shared';
 import { buildArbPlan } from '../src/core/planner';
 
 const WETH = '0x4200000000000000000000000000000000000006' as const;
@@ -93,6 +93,29 @@ describe('buildArbPlan', () => {
     expect(plan!.provider).toBe(1);
   });
 
+  it('uses the Balancer provider index and zero flash fee', () => {
+    const input = {
+      opportunity: opportunity({ provider: 'balancer' as const }),
+      baseToken,
+      quoteToken,
+      basePriceUsd: 3_000,
+      slippageBps: 30,
+      gasCostUsd: 0.1,
+      nowMs: 1_700_000_000_000,
+    };
+    const plan = buildArbPlan(input);
+    const aavePlan = buildArbPlan({
+      ...input,
+      opportunity: opportunity({ provider: 'aave' }),
+    });
+
+    expect(plan).not.toBeNull();
+    expect(plan!.provider).toBe(2);
+    expect(aavePlan).not.toBeNull();
+    // Zero fee leaves 5 bps of the 10 WETH loan in the profit gate versus Aave.
+    expect(plan!.minProfit - aavePlan!.minProfit).toBe(5_000_000_000_000_000n);
+  });
+
   it('rejects a route with the wrong token direction', () => {
     const broken = opportunity();
     broken.legs[0] = { ...broken.legs[0]!, tokenIn: USDC, tokenOut: WETH };
@@ -145,6 +168,88 @@ describe('buildArbPlan', () => {
       slippageBps: 30,
       gasCostUsd: 0.1,
     });
+    expect(plan).toBeNull();
+  });
+
+  it('builds a cross-DEX plan combining Aerodrome and Sushi V2 legs', () => {
+    const crossDex = opportunity({
+      provider: 'balancer',
+      legs: [
+        {
+          poolId: 'aero-vol',
+          kind: 'aerodrome',
+          venue: 'Aero vol WETH/USDC 0.30%',
+          tokenIn: WETH,
+          tokenOut: USDC,
+          tokenInSymbol: 'WETH',
+          tokenOutSymbol: 'USDC',
+          amountIn: (10n * 10n ** 18n).toString(),
+          amountOut: (30_000n * 10n ** 6n).toString(),
+          stable: false,
+          factory: BASE_ADDRESSES.aerodromeFactory,
+          router: BASE_ADDRESSES.aerodromeRouter,
+        },
+        {
+          poolId: 'sushi-v2',
+          kind: 'univ2',
+          venue: 'SushiV2 WETH/USDC 0.30%',
+          tokenIn: USDC,
+          tokenOut: WETH,
+          tokenInSymbol: 'USDC',
+          tokenOutSymbol: 'WETH',
+          amountIn: (30_000n * 10n ** 6n).toString(),
+          amountOut: (10_050n * 10n ** 15n).toString(),
+          router: BASE_ADDRESSES.sushiV2Router,
+        },
+      ],
+    });
+
+    const plan = buildArbPlan({
+      opportunity: crossDex,
+      baseToken,
+      quoteToken,
+      basePriceUsd: 3_000,
+      slippageBps: 30,
+      gasCostUsd: 0.1,
+      nowMs: 1_700_000_000_000,
+    });
+
+    expect(plan).not.toBeNull();
+    expect(plan!.provider).toBe(2);
+    expect(plan!.swaps[0]!.kind).toBe(SWAP_KIND.aerodrome);
+    expect(plan!.swaps[0]!.router).toBe(BASE_ADDRESSES.aerodromeRouter);
+    expect(plan!.swaps[0]!.factory).toBe(BASE_ADDRESSES.aerodromeFactory);
+    expect(plan!.swaps[0]!.stable).toBe(false);
+    expect(plan!.swaps[0]!.fee).toBe(0);
+
+    expect(plan!.swaps[1]!.kind).toBe(SWAP_KIND.uniswapV2);
+    expect(plan!.swaps[1]!.router).toBe(BASE_ADDRESSES.sushiV2Router);
+    expect(plan!.swaps[1]!.factory).toBe(ZERO_ADDRESS);
+    expect(plan!.swaps[1]!.stable).toBe(false);
+    expect(plan!.swaps[1]!.fee).toBe(0);
+  });
+
+  it('rejects an Aerodrome leg with zero factory address', () => {
+    const invalidAero = opportunity({
+      legs: [
+        {
+          ...opportunity().legs[0]!,
+          kind: 'aerodrome',
+          factory: ZERO_ADDRESS,
+        },
+        opportunity().legs[1]!,
+      ],
+    });
+
+    const plan = buildArbPlan({
+      opportunity: invalidAero,
+      baseToken,
+      quoteToken,
+      basePriceUsd: 3_000,
+      slippageBps: 30,
+      gasCostUsd: 0.1,
+    });
+
     expect(plan).toBeNull();
   });
 });

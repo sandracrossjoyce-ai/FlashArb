@@ -1,4 +1,5 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
+import type { SimulateQuoteRequest } from '@fla/shared';
 import type { ArbEngine } from '../engine';
 import type { BotConfig } from '../config';
 import { logger } from '../logger';
@@ -27,13 +28,42 @@ export class ApiServer {
     this.app.get('/api/status', async () => this.engine.getStatus());
 
     this.app.get('/api/opportunities', async () => {
-      const dashboard = this.engine.getDashboard();
+      const dashboard = await this.engine.getDashboard();
       return { items: dashboard.opportunities };
     });
 
     this.app.get('/api/trades', async () => {
-      const dashboard = this.engine.getDashboard();
+      const dashboard = await this.engine.getDashboard();
       return { items: dashboard.trades };
+    });
+
+    this.app.post('/api/simulate-quote', async (request, reply) => {
+      const body = request.body as Partial<SimulateQuoteRequest> | null;
+      if (
+        !body ||
+        typeof body.buyPoolId !== 'string' ||
+        typeof body.sellPoolId !== 'string' ||
+        typeof body.provider !== 'string' ||
+        typeof body.loanAmountUsd !== 'number'
+      ) {
+        return reply.code(400).send({
+          data: null,
+          error: 'buyPoolId, sellPoolId, provider, and loanAmountUsd are required',
+        });
+      }
+
+      try {
+        const result = await this.engine.simulateQuote({
+          buyPoolId: body.buyPoolId,
+          sellPoolId: body.sellPoolId,
+          provider: body.provider,
+          loanAmountUsd: body.loanAmountUsd,
+        });
+        return { data: result, error: null };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        return reply.code(400).send({ data: null, error: message });
+      }
     });
 
     this.app.post('/api/control/pause', async (request, reply) => {

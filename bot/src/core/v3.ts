@@ -2,11 +2,88 @@ import type { Address } from 'viem';
 import {
   BASE_ADDRESSES,
   ZERO_ADDRESS,
+  aerodromePoolAbi,
   parseUnits,
   uniswapV3QuoterV2Abi,
 } from '@fla/shared';
 import type { BotPublicClient } from '../chain/client';
+import { getAmountOutAerodromeVolatile, getAmountOutV2 } from './amm';
 import type { PoolState, QuoteV3Fn } from './types';
+import { quoteV3Local } from './v3math';
+
+export function isPoolActive(pool: PoolState): boolean {
+  if (pool.kind === 'univ3') return (pool.liquidity ?? 0n) > 0n;
+  return (pool.reserve0 ?? 0n) > 0n && (pool.reserve1 ?? 0n) > 0n;
+}
+
+function reservesForDirection(
+  pool: PoolState,
+  tokenIn: Address,
+  tokenOut: Address,
+): [bigint, bigint] | null {
+  const { reserve0, reserve1 } = pool;
+  if (reserve0 === undefined || reserve1 === undefined || reserve0 <= 0n || reserve1 <= 0n) {
+    return null;
+  }
+  const inLower = tokenIn.toLowerCase();
+  const outLower = tokenOut.toLowerCase();
+  const t0 = pool.token0.toLowerCase();
+  const t1 = pool.token1.toLowerCase();
+
+  if (inLower === t0 && outLower === t1) return [reserve0, reserve1];
+  if (inLower === t1 && outLower === t0) return [reserve1, reserve0];
+  return null;
+}
+
+/**
+ * Pure local quote for any supported pool kind when sufficient state is loaded.
+ * Returns `null` when an on-chain fallback is needed (V3 outside tick window,
+ * or Aerodrome stable curve).
+ */
+export function quotePoolLocal(
+  pool: PoolState,
+  tokenIn: Address,
+  tokenOut: Address,
+  amountIn: bigint,
+): bigint | null {
+  if (amountIn <= 0n) return 0n;
+
+  if (pool.kind === 'univ3') {
+    return quoteV3Local(pool, tokenIn, tokenOut, amountIn);
+  }
+
+  if (pool.kind === 'univ2') {
+    const reserves = reservesForDirection(pool, tokenIn, tokenOut);
+    if (!reserves) return 0n;
+    const feeBps = BigInt(Math.round((pool.fee ?? 3_000) / 100));
+    return getAmountOutV2(amountIn, reserves[0], reserves[1], feeBps);
+  }
+
+  // Aerodrome: volatile pools use local constant-product math; stable pools
+  // delegate to canonical `pool.getAmountOut` on-chain.
+  if (pool.stable) return null;
+  const reserves = reservesForDirection(pool, tokenIn, tokenOut);
+  if (!reserves) return 0n;
+  const feeBps = BigInt(Math.round((pool.fee ?? 3_000) / 100));
+  return getAmountOutAerodromeVolatile(amountIn, reserves[0], reserves[1], feeBps);
+}
+
+export async function quoteAerodrome(
+  client: BotPublicClient,
+  pool: PoolState,
+  tokenIn: Address,
+  amountIn: bigint,
+  blockNumber: bigint,
+): Promise<bigint> {
+  if (amountIn <= 0n) return 0n;
+  return client.readContract({
+    address: pool.address,
+    abi: aerodromePoolAbi,
+    functionName: 'getAmountOut',
+    args: [amountIn, tokenIn],
+    blockNumber,
+  });
+}
 
 export async function quoteV3(
   client: BotPublicClient,
@@ -37,10 +114,34 @@ export async function quoteV3(
   return result[0];
 }
 
-export function makeQuoteV3(client: BotPublicClient): QuoteV3Fn {
-  return (pool, tokenIn, tokenOut, amountIn, blockNumber) =>
-    quoteV3(client, pool, tokenIn, tokenOut, amountIn, blockNumber);
+export interface QuotePoolOptions {
+  /** When true, skip on-chain RPC fallbacks when local state cannot cover a swap. */
+  localOnly?: boolean;
 }
+
+export function makeQuoteV3(
+  client: BotPublicClient,
+  options: QuotePoolOptions = {},
+): QuoteV3Fn {
+  return async (pool, tokenIn, tokenOut, amountIn, blockNumber) => {
+    try {
+      const local = quotePoolLocal(pool, tokenIn, tokenOut, amountIn);
+      if (local !== null) return local;
+    } catch {
+      // Incomplete local state or an unsafe path: use the canonical quote.
+    }
+    if (options.localOnly) return 0n;
+    if (pool.kind === 'aerodrome') {
+      return quoteAerodrome(client, pool, tokenIn, amountIn, blockNumber);
+    }
+    if (pool.kind === 'univ3') {
+      return quoteV3(client, pool, tokenIn, tokenOut, amountIn, blockNumber);
+    }
+    return 0n;
+  };
+}
+
+export const makeQuotePool = makeQuoteV3;
 
 /** USD ladder, capped by the risk limit and converted to base-token units. */
 export function candidateLoanSizes(
@@ -66,6 +167,66 @@ export function candidateLoanSizes(
 }
 
 /**
+ * Value one whole unit of `token` in `quoteToken` through the deepest pool
+ * that holds both. Quotes include fee and price impact, so this is a reference
+ * price, not a manipulation-resistant oracle.
+ */
+export async function getTokenPriceUsd(
+  client: BotPublicClient,
+  pools: PoolState[],
+  token: Address,
+  quoteToken: Address,
+  tokenDecimals: number,
+  quoteDecimals: number,
+  blockNumber: bigint,
+): Promise<number> {
+  if (token.toLowerCase() === quoteToken.toLowerCase()) return 1;
+
+  const v3Candidates = pools
+    .filter(
+      (pool) =>
+        pool.kind === 'univ3' &&
+        (pool.liquidity ?? 0n) > 0n &&
+        poolHasTokens(pool, token, quoteToken),
+    )
+    .sort((a, b) => {
+      const left = a.liquidity ?? 0n;
+      const right = b.liquidity ?? 0n;
+      return left < right ? 1 : left > right ? -1 : 0;
+    });
+
+  const probe = 10n ** BigInt(tokenDecimals);
+  for (const pool of v3Candidates) {
+    try {
+      const local = quotePoolLocal(pool, token, quoteToken, probe);
+      if (local !== null && local > 0n) return Number(local) / 10 ** quoteDecimals;
+      const out = await quoteV3(client, pool, token, quoteToken, probe, blockNumber);
+      if (out > 0n) return Number(out) / 10 ** quoteDecimals;
+    } catch {
+      // Try the next pool.
+    }
+  }
+
+  const otherCandidates = pools.filter(
+    (pool) =>
+      pool.kind !== 'univ3' &&
+      isPoolActive(pool) &&
+      poolHasTokens(pool, token, quoteToken),
+  );
+  const quoteFn = makeQuotePool(client);
+  for (const pool of otherCandidates) {
+    try {
+      const out = await quoteFn(pool, token, quoteToken, probe, blockNumber);
+      if (out > 0n) return Number(out) / 10 ** quoteDecimals;
+    } catch {
+      // Try the next pool.
+    }
+  }
+
+  return 0;
+}
+
+/**
  * Use the deepest WETH/USDC pool as a USD reference. Callers cache this value
  * for a few seconds; it is not a manipulation-resistant oracle.
  */
@@ -76,20 +237,32 @@ export async function getWethPriceUsd(
   usdc: Address,
   blockNumber: bigint,
 ): Promise<number> {
-  const candidates = pools
-    .filter((pool) => (pool.liquidity ?? 0n) > 0n)
-    .sort((a, b) => {
-      const left = a.liquidity ?? 0n;
-      const right = b.liquidity ?? 0n;
-      return left < right ? 1 : left > right ? -1 : 0;
-    });
+  const fromPools = await getTokenPriceUsd(client, pools, weth, usdc, 18, 6, blockNumber);
+  if (fromPools > 0) return fromPools;
 
-  for (const pool of candidates) {
+  // Fallback when WETH/USDC is not in the configured PAIRS list: query
+  // canonical V3 fee tiers directly so native ETH gas stays priced in USD.
+  const probe = 10n ** 18n;
+  for (const fee of [500, 100, 3_000]) {
     try {
-      const out = await quoteV3(client, pool, weth, usdc, 10n ** 18n, blockNumber);
-      if (out > 0n) return Number(out) / 1e6;
+      const { result } = await client.simulateContract({
+        address: BASE_ADDRESSES.uniswapV3QuoterV2,
+        abi: uniswapV3QuoterV2Abi,
+        functionName: 'quoteExactInputSingle',
+        args: [
+          {
+            tokenIn: weth,
+            tokenOut: usdc,
+            amountIn: probe,
+            fee,
+            sqrtPriceLimitX96: 0n,
+          },
+        ],
+        blockNumber,
+      });
+      if (result[0] > 0n) return Number(result[0]) / 1e6;
     } catch {
-      // Try the next pool.
+      // Try the next fee tier.
     }
   }
 

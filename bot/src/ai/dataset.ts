@@ -5,7 +5,7 @@ import type { AiFeaturesV1, AiLabelsV1, BotMode } from '@fla/shared';
 const MAX_LOGGED_IDS = 20_000;
 
 /**
- * Append-only JSONL dataset writer. One file per mode keeps demo/paper/live
+ * Append-only JSONL dataset writer. One file per mode keeps paper/live
  * data separate, matching the runtime store.
  *
  * Writes are synchronous because a scan produces at most a few dozen small

@@ -1,15 +1,23 @@
-import { randomUUID } from 'node:crypto';
 import {
+  formatUnits,
   formatUsd,
+  parseUnits,
   PROVIDER_FEE_BPS,
+  PROVIDER_LABELS,
   type AiFeaturesV1,
   type AiLabelsV1,
   type ArbParams,
   type BotStatus,
   type DashboardData,
   type Opportunity,
+  type PairSpreadSnapshot,
+  type PairTarget,
+  type PoolMarketSnapshot,
+  type ProviderName,
+  type RouteBreakdownSnapshot,
+  type SimulateQuoteRequest,
+  type SimulateQuoteResponse,
   type TokenInfo,
-  type Trade,
 } from '@fla/shared';
 import { AiDataset } from './ai/dataset';
 import { buildAiFeatures } from './ai/features';
@@ -20,15 +28,28 @@ import {
   type PendingPersistence,
 } from './ai/persistence';
 import { AiScorer } from './ai/scorer';
-import { createPublicClientFor, createWalletFor, type BotPublicClient } from './chain/client';
+import { BlockSource } from './chain/blocks';
+import {
+  createPublicClientFor,
+  createWalletFor,
+  createWsClientFor,
+  type BotPublicClient,
+} from './chain/client';
 import { discoverPools, refreshPools } from './chain/discovery';
+import { refreshTicks } from './chain/ticks';
 import { ApiServer } from './api/server';
 import type { BotConfig } from './config';
-import { ceilDiv } from './core/amm';
+import { applySlippage, ceilDiv, priceFromSqrtPriceX96 } from './core/amm';
 import { buildArbPlan } from './core/planner';
-import { detectOpportunities } from './core/detector';
+import { detectOpportunities, type BestSpreadObservation } from './core/detector';
 import type { PoolState } from './core/types';
-import { getWethPriceUsd, makeQuoteV3 } from './core/v3';
+import {
+  getTokenPriceUsd,
+  getWethPriceUsd,
+  isPoolActive,
+  makeQuotePool,
+  quotePoolLocal,
+} from './core/v3';
 import { ExecutionService, type ExecutionResult } from './execution/executor';
 import { logger } from './logger';
 import { Notifier } from './ops/telegram';
@@ -39,6 +60,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
 }
 
+interface ScanContext {
+  pair: PairTarget;
+  base: TokenInfo;
+  quote: TokenInfo;
+  pools: PoolState[];
+  basePriceUsd: number;
+}
+
 export class ArbEngine {
   private readonly store: Store;
   private readonly risk: RiskManager;
@@ -47,6 +76,7 @@ export class ArbEngine {
   private publicClient?: BotPublicClient;
   private execution?: ExecutionService;
   private api?: ApiServer;
+  private blocks?: BlockSource;
 
   private pools: PoolState[] = [];
   private readonly startedAt = Date.now();
@@ -54,23 +84,29 @@ export class ArbEngine {
   private scans = 0;
   private running = false;
   private scanning = false;
+  private lastScanAt = 0;
   private lastError?: string;
   private lastPriceUsd = 3_000;
-  private lastPriceAt = 0;
-  private timer?: NodeJS.Timeout;
-  private demoPoolCount = 0;
+  private lastEthPriceUsd = 3_000;
+  private readonly priceCache = new Map<string, { price: number; at: number }>();
   private readonly lastExecutionAt = new Map<string, number>();
   private readonly aiHistory = new AiHistory();
   private readonly aiScorer: AiScorer;
   private readonly aiDataset?: AiDataset;
   private readonly persistence = new PersistenceTracker();
+  private latestMarkets: PairSpreadSnapshot[] = [];
+  private latestPools: PoolMarketSnapshot[] = [];
+  private latestTopRoutes: RouteBreakdownSnapshot[] = [];
 
   constructor(private readonly config: BotConfig) {
-    this.store = new Store(config.mode);
+    this.store = new Store(config.mode, {
+      databaseUrl: config.databaseUrl,
+      redisUrl: config.redisUrl,
+    });
     this.risk = new RiskManager(config.strategy.dailyLossLimitUsd);
     this.notifier = new Notifier(config.telegram);
-    this.aiScorer = new AiScorer(config.ai, config.mode);
-    if (config.mode !== 'demo' && config.ai.featureLog) {
+    this.aiScorer = new AiScorer(config.ai);
+    if (config.ai.featureLog) {
       this.aiDataset = new AiDataset(config.mode, undefined, (error) => {
         logger.warn({ error: errorMessage(error) }, 'AI dataset write failed');
       });
@@ -81,95 +117,90 @@ export class ArbEngine {
     if (this.running) return;
     this.running = true;
 
+    await this.store.init();
+
     this.api = new ApiServer(this, this.config);
     await this.api.start();
 
-    if (this.config.mode === 'demo') {
-      this.demoPoolCount = 3;
-      await this.demoScan();
-      this.timer = setInterval(() => void this.demoScan(), 5_000);
-      this.timer.unref?.();
-      logger.info(
-        { mode: 'demo', dashboard: `http://${this.config.api.host}:${this.config.api.port}` },
-        'Flash arb bot started with synthetic data',
-      );
-    } else {
-      const publicClient = createPublicClientFor(this.config);
-      this.publicClient = publicClient;
-      const chainId = await publicClient.getChainId();
-      if (chainId !== this.config.chainId) {
-        throw new Error(`RPC chain ${chainId} does not match CHAIN_ID ${this.config.chainId}`);
-      }
+    const publicClient = createPublicClientFor(this.config);
+    this.publicClient = publicClient;
+    const chainId = await publicClient.getChainId();
+    if (chainId !== this.config.chainId) {
+      throw new Error(`RPC chain ${chainId} does not match CHAIN_ID ${this.config.chainId}`);
+    }
 
-      const block = await publicClient.getBlockNumber();
-      this.pools = await discoverPools(publicClient, this.config, block);
-      if (this.pools.length === 0) {
-        throw new Error(
-          'No Uniswap V3 pools discovered. Check RPC_URL, UNIV3_FEE_TIERS and token addresses.',
-        );
-      }
-
-      this.lastBlock = block;
-      this.demoPoolCount = 0;
-
-      const walletContext = createWalletFor(this.config);
-      this.execution = new ExecutionService(
-        this.config,
-        {
-          publicClient,
-          wallet: walletContext?.wallet,
-          account: walletContext?.account,
-        },
-        this.store,
-        this.risk,
-        this.notifier,
-      );
-
-      const price = await getWethPriceUsd(
-        publicClient,
-        this.pools,
-        this.config.tokens.WETH.address,
-        this.config.tokens.USDC.address,
-        block,
-      );
-      if (price > 0) {
-        this.lastPriceUsd = price;
-        this.lastPriceAt = Date.now();
-      }
-
-      await this.scan();
-      this.timer = setInterval(
-        () => void this.scan(),
-        this.config.strategy.scanIntervalMs,
-      );
-      this.timer.unref?.();
-
-      logger.info(
-        {
-          mode: this.config.mode,
-          dryRun: this.config.dryRun,
-          pools: this.pools.length,
-          feeTiers: this.config.strategy.feeTiers,
-          wethPriceUsd: this.lastPriceUsd,
-          dashboard: `http://${this.config.api.host}:${this.config.api.port}`,
-        },
-        'Flash arb bot started',
+    const block = await publicClient.getBlockNumber();
+    this.pools = await discoverPools(publicClient, this.config, block);
+    if (this.pools.length === 0) {
+      throw new Error(
+        'No pools discovered across Uniswap V3, Sushi V2, or Aerodrome. Check RPC_URL, PAIRS, and token addresses.',
       );
     }
 
+    this.lastBlock = block;
+    this.latestPools = this.buildPoolSnapshots(this.pools);
+
+    const walletContext = createWalletFor(this.config);
+    this.execution = new ExecutionService(
+      this.config,
+      {
+        publicClient,
+        wallet: walletContext?.wallet,
+        account: walletContext?.account,
+      },
+      this.store,
+      this.risk,
+      this.notifier,
+    );
+
+    await this.scan();
+
+    this.blocks = new BlockSource({
+      ...(this.config.wsUrl ? { wsClient: createWsClientFor(this.config) } : {}),
+      pollIntervalMs: this.config.strategy.scanIntervalMs,
+      onBlock: (blockNumber, baseFeePerGas) =>
+        void this.scan({
+          ...(blockNumber !== undefined ? { blockNumber } : {}),
+          ...(baseFeePerGas !== undefined ? { baseFeePerGas } : {}),
+        }),
+      onError: (error) =>
+        logger.warn({ error: error.message }, 'Block subscription unavailable'),
+      onModeChange: (mode) =>
+        logger.info(
+          { mode, pollIntervalMs: this.config.strategy.scanIntervalMs },
+          mode === 'websocket' ? 'Watching new block headers' : 'Polling for new blocks',
+        ),
+    });
+    this.blocks.start();
+
+    logger.info(
+      {
+        mode: this.config.mode,
+        dryRun: this.config.dryRun,
+        pools: this.pools.length,
+        pairs: this.config.pairs.map((pair) => pair.label),
+        wethPriceUsd: this.lastEthPriceUsd,
+        dashboard: `http://${this.config.api.host}:${this.config.api.port}`,
+      },
+      'Flash arb bot started',
+    );
+
     await this.notifier.send(
       `Flash arb bot started on ${this.config.chainName} in ${this.config.mode.toUpperCase()} mode. ` +
-        `Pools: ${this.pools.length || this.demoPoolCount}.`,
+        `Pools: ${this.pools.length}.`,
     );
   }
 
   async stop(): Promise<void> {
-    if (this.timer) clearInterval(this.timer);
-    this.timer = undefined;
-    await this.api?.close();
-    this.api = undefined;
-    this.running = false;
-    this.store.flush();
+    this.blocks?.stop();
+    this.blocks = undefined;
+    try {
+      await this.api?.close();
+    } finally {
+      this.api = undefined;
+      this.running = false;
+      await this.store.close();
+    }
   }
 
   getStatus(): BotStatus {
@@ -184,7 +215,8 @@ export class ArbEngine {
       startedAt: this.startedAt,
       uptimeSec,
       ...(this.lastBlock !== undefined ? { lastBlock: this.lastBlock.toString() } : {}),
-      poolCount: this.pools.length || this.demoPoolCount,
+      poolCount: this.pools.length,
+      pairs: this.config.pairs.map((pair) => pair.label),
       scans: this.scans,
       opportunities: this.store.opportunityCount,
       trades: this.store.tradeCount,
@@ -196,8 +228,121 @@ export class ArbEngine {
     };
   }
 
-  getDashboard(): DashboardData {
-    return this.store.snapshot(this.getStatus());
+  async getDashboard(): Promise<DashboardData> {
+    const base = await this.store.snapshotAsync(this.getStatus());
+    return {
+      ...base,
+      markets: this.latestMarkets,
+      pools: this.latestPools,
+      topRoutes: this.latestTopRoutes,
+    };
+  }
+
+  async simulateQuote(request: SimulateQuoteRequest): Promise<SimulateQuoteResponse> {
+    if (!(request.provider in PROVIDER_LABELS)) {
+      throw new Error('Invalid flash-loan provider');
+    }
+    if (!Number.isFinite(request.loanAmountUsd) || request.loanAmountUsd <= 0 || request.loanAmountUsd > 500_000) {
+      throw new Error('loanAmountUsd must be between 1 and 500,000');
+    }
+
+    const buyPool = this.pools.find((pool) => pool.id === request.buyPoolId.toLowerCase());
+    const sellPool = this.pools.find((pool) => pool.id === request.sellPoolId.toLowerCase());
+    if (!buyPool || !sellPool) {
+      throw new Error('Selected pool not found — wait for initial pool discovery');
+    }
+    if (buyPool.id === sellPool.id) {
+      throw new Error('Buy venue and sell venue must be different pools');
+    }
+    if (!buyPool.pairId || buyPool.pairId !== sellPool.pairId) {
+      throw new Error('Buy and sell pools must belong to the same pair');
+    }
+
+    const pair = this.config.pairs.find((candidate) => candidate.id === buyPool.pairId);
+    if (!pair) throw new Error('Pair configuration not found');
+    const base = this.config.tokens[pair.base];
+    const quote = this.config.tokens[pair.quote];
+    if (!base || !quote) throw new Error('Pair token metadata not found');
+
+    const basePriceUsd =
+      this.priceCache.get(base.address.toLowerCase())?.price ??
+      this.impliedSpotPriceUsd(buyPool, base, quote);
+    if (!Number.isFinite(basePriceUsd) || basePriceUsd <= 0) {
+      throw new Error('USD reference price unavailable yet');
+    }
+
+    const loanRaw = parseUnits(
+      (request.loanAmountUsd / basePriceUsd).toFixed(base.decimals),
+      base.decimals,
+    );
+    if (loanRaw <= 0n) throw new Error('Loan amount is too small');
+
+    const block = this.lastBlock ?? 0n;
+    const quoteFn = this.publicClient
+      ? makeQuotePool(this.publicClient, {
+          localOnly: this.config.strategy.localQuotesOnly,
+        })
+      : async (pool: PoolState, tokenIn: typeof base.address, tokenOut: typeof quote.address, amountIn: bigint) =>
+          quotePoolLocal(pool, tokenIn, tokenOut, amountIn) ?? 0n;
+
+    const leg1Out = await quoteFn(buyPool, base.address, quote.address, loanRaw, block);
+    const leg2Out =
+      leg1Out > 0n
+        ? await quoteFn(sellPool, quote.address, base.address, leg1Out, block)
+        : 0n;
+
+    const flashFeeBps = PROVIDER_FEE_BPS[request.provider as ProviderName];
+    const flashFeeRaw = ceilDiv(loanRaw * BigInt(flashFeeBps), 10_000n);
+    const gasCostUsd = this.config.strategy.gasCostUsd;
+    const slippageBps = this.config.strategy.slippageBps;
+
+    const baseScale = 10 ** base.decimals;
+    const grossProfitRaw = leg2Out > 0n ? leg2Out - loanRaw : -loanRaw;
+    const grossProfitUsd = (Number(grossProfitRaw) / baseScale) * basePriceUsd;
+    const flashFeeUsd = (Number(flashFeeRaw) / baseScale) * basePriceUsd;
+    const netProfitUsd = leg2Out > 0n ? grossProfitUsd - flashFeeUsd - gasCostUsd : 0;
+    const spreadBps =
+      leg2Out > 0n ? (Number(leg2Out) / Number(loanRaw) - 1) * 10_000 : 0;
+
+    const minOutFinal = applySlippage(leg2Out, slippageBps);
+    const gasBufferRaw = BigInt(Math.ceil((gasCostUsd / basePriceUsd) * baseScale));
+    const minProfitRaw = leg2Out > 0n ? minOutFinal - loanRaw - flashFeeRaw - gasBufferRaw : 0n;
+    const minProfitUsd = (Number(minProfitRaw) / baseScale) * basePriceUsd;
+
+    const note =
+      leg1Out <= 0n || leg2Out <= 0n
+        ? 'Swap exceeds the pool’s local liquidity/tick window at this loan size (try a smaller amount).'
+        : undefined;
+
+    return {
+      pair: pair.label,
+      baseSymbol: base.symbol,
+      quoteSymbol: quote.symbol,
+      buyVenue: buyPool.label,
+      sellVenue: sellPool.label,
+      provider: request.provider,
+      loanAmountFormatted: `${Number(formatUnits(loanRaw, base.decimals)).toFixed(6)} ${base.symbol}`,
+      loanAmountUsd: request.loanAmountUsd,
+      leg1OutFormatted:
+        leg1Out > 0n
+          ? `${Number(formatUnits(leg1Out, quote.decimals)).toFixed(4)} ${quote.symbol}`
+          : '0',
+      leg2OutFormatted:
+        leg2Out > 0n
+          ? `${Number(formatUnits(leg2Out, base.decimals)).toFixed(6)} ${base.symbol}`
+          : '0',
+      spreadBps,
+      grossProfitUsd: leg2Out > 0n ? grossProfitUsd : 0,
+      flashFeeBps,
+      flashFeeUsd,
+      gasCostUsd,
+      netProfitUsd,
+      minProfitUsd,
+      slippageBps,
+      executable: leg2Out > 0n && netProfitUsd > 0 && minProfitRaw > 0n,
+      ...(this.lastBlock !== undefined ? { blockNumber: this.lastBlock.toString() } : {}),
+      ...(note ? { note } : {}),
+    };
   }
 
   pause(reason = 'manual'): BotStatus {
@@ -214,72 +359,247 @@ export class ArbEngine {
     return this.getStatus();
   }
 
-  private async scan(): Promise<void> {
+  private async buildScanContexts(
+    client: BotPublicClient,
+    block: bigint,
+  ): Promise<ScanContext[]> {
+    const contexts: ScanContext[] = [];
+
+    await Promise.all(
+      this.config.pairs.map(async (pair) => {
+        const base = this.config.tokens[pair.base];
+        const quote = this.config.tokens[pair.quote];
+        if (!base || !quote) return;
+
+        const pools = this.pools.filter(
+          (pool) => pool.pairId === pair.id && isPoolActive(pool),
+        );
+        if (pools.length < 2) return;
+
+        const basePriceUsd = await this.resolvePrice(client, base, quote, pools, block);
+        if (basePriceUsd <= 0) {
+          logger.warn({ pair: pair.label }, 'No USD price for pair; skipping it');
+          return;
+        }
+
+        contexts.push({ pair, base, quote, pools, basePriceUsd });
+      }),
+    );
+
+    const order = new Map(this.config.pairs.map((pair, index) => [pair.id, index]));
+    return contexts.sort(
+      (a, b) => (order.get(a.pair.id) ?? 0) - (order.get(b.pair.id) ?? 0),
+    );
+  }
+
+  private async resolvePrice(
+    client: BotPublicClient,
+    base: TokenInfo,
+    quote: TokenInfo,
+    pools: PoolState[],
+    block: bigint,
+  ): Promise<number> {
+    const key = base.address.toLowerCase();
+    const cached = this.priceCache.get(key);
+    if (cached && Date.now() - cached.at < 30_000) return cached.price;
+
+    const price = await getTokenPriceUsd(
+      client,
+      pools,
+      base.address,
+      quote.address,
+      base.decimals,
+      quote.decimals,
+      block,
+    );
+    if (price > 0) {
+      this.priceCache.set(key, { price, at: Date.now() });
+      return price;
+    }
+    return cached?.price ?? 0;
+  }
+
+  private async resolveEthPrice(
+    client: BotPublicClient,
+    contexts: ScanContext[],
+    block: bigint,
+  ): Promise<number> {
+    const wethContext = contexts.find((context) => context.base.symbol === 'WETH');
+    if (wethContext && wethContext.basePriceUsd > 0) {
+      this.lastEthPriceUsd = wethContext.basePriceUsd;
+      return wethContext.basePriceUsd;
+    }
+
+    const weth = this.config.tokens.WETH;
+    const usdc = this.config.tokens.USDC;
+    const key = weth.address.toLowerCase();
+    const cached = this.priceCache.get(key);
+    if (cached && Date.now() - cached.at < 30_000) {
+      this.lastEthPriceUsd = cached.price;
+      return cached.price;
+    }
+
+    const price = await getWethPriceUsd(client, this.pools, weth.address, usdc.address, block);
+    if (price > 0) {
+      this.priceCache.set(key, { price, at: Date.now() });
+      this.lastEthPriceUsd = price;
+      return price;
+    }
+
+    return cached?.price ?? this.lastEthPriceUsd;
+  }
+
+  private async scan(hint?: {
+    blockNumber?: bigint;
+    baseFeePerGas?: bigint | null;
+  }): Promise<void> {
     const publicClient = this.publicClient;
     if (!publicClient || this.scanning || !this.running) return;
+    if (
+      hint !== undefined &&
+      this.config.strategy.minScanIntervalMs > 0 &&
+      Date.now() - this.lastScanAt < this.config.strategy.minScanIntervalMs
+    ) {
+      return;
+    }
+    const lockAcquired = await this.store.acquireScanLock(120_000);
+    if (!lockAcquired) {
+      logger.debug({ mode: this.config.mode }, 'Skipping scan; another instance holds the lock');
+      return;
+    }
     this.scanning = true;
+    this.lastScanAt = Date.now();
     const quoteStartedAt = Date.now();
 
     try {
-      const block = await publicClient.getBlockNumber();
+      const block = hint?.blockNumber ?? (await publicClient.getBlockNumber());
+      const hasHeaderFee = hint?.baseFeePerGas !== undefined;
       const [, blockData] = await Promise.all([
         refreshPools(publicClient, this.pools, block),
-        // Base fee is a feature, not a requirement. Never fail a scan for it.
-        publicClient.getBlock({ blockNumber: block }).catch(() => null),
+        // Reuse the WebSocket block header's baseFeePerGas when present to
+        // avoid an extra eth_getBlockByNumber call on every scan.
+        hasHeaderFee
+          ? Promise.resolve(null)
+          : publicClient.getBlock({ blockNumber: block }).catch(() => null),
       ]);
+      const baseFeeRaw = hasHeaderFee ? hint.baseFeePerGas : blockData?.baseFeePerGas;
       const baseFeeGwei =
-        typeof blockData?.baseFeePerGas === 'bigint'
-          ? Number(blockData.baseFeePerGas) / 1e9
-          : null;
+        typeof baseFeeRaw === 'bigint' ? Number(baseFeeRaw) / 1e9 : null;
       this.lastBlock = block;
 
-      if (Date.now() - this.lastPriceAt > 30_000) {
-        const price = await getWethPriceUsd(
-          publicClient,
-          this.pools,
-          this.config.tokens.WETH.address,
-          this.config.tokens.USDC.address,
-          block,
-        );
-        if (price > 0) {
-          this.lastPriceUsd = price;
-          this.lastPriceAt = Date.now();
-        }
+      await refreshTicks(publicClient, this.pools, block);
+
+      const quoteFn = makeQuotePool(publicClient, {
+        localOnly: this.config.strategy.localQuotesOnly,
+      });
+      const contexts = await this.buildScanContexts(publicClient, block);
+      if (contexts.length === 0) {
+        throw new Error('No configured pair has two quotable pools and a USD price');
       }
 
-      const pair = this.config.pairs[0];
-      if (!pair) throw new Error('No pair configured');
-      const baseToken = this.config.tokens[pair.base];
-      const quoteToken = this.config.tokens[pair.quote];
-      if (!baseToken || !quoteToken) throw new Error(`Missing token config for ${pair.label}`);
-      if (this.lastPriceUsd <= 0) throw new Error('WETH reference price is unavailable');
-      this.aiHistory.recordPrice(this.lastPriceUsd);
-
-      const quoteFn = makeQuoteV3(publicClient);
+      const ethPriceUsd = await this.resolveEthPrice(publicClient, contexts, block);
+      const reference =
+        contexts.find((context) => context.base.symbol === 'WETH')?.basePriceUsd ??
+        contexts[0]!.basePriceUsd;
+      this.lastPriceUsd = reference;
+      this.aiHistory.recordPrice(reference);
 
       // Resolve the previous scan's persistence sample before detecting new
       // candidates. These labels use only information available at this block.
       const persistenceLabels = await this.persistence.resolveAll(
-        (pending) => this.requotePersistence(pending, quoteFn, block, baseToken),
+        (pending) => this.requotePersistence(pending, quoteFn, block),
         block,
       );
       for (const label of persistenceLabels) this.aiDataset?.appendLabel(label);
 
-      const opportunities = await detectOpportunities({
-        pair,
-        base: baseToken,
-        quote: quoteToken,
-        pools: this.pools,
-        basePriceUsd: this.lastPriceUsd,
-        maxLoanUsd: this.config.strategy.maxLoanUsd,
-        minProfitUsd: this.config.strategy.minProfitUsd,
-        gasCostUsd: this.config.strategy.gasCostUsd,
-        preferredProvider: this.config.strategy.preferredProvider,
-        blockNumber: block,
-        maxCandidates: this.config.ai.maxCandidates,
-        quoteFn,
-        debug: (message, meta) => logger.debug({ ...meta, message }, 'Detector'),
-      });
+      const opportunities: Opportunity[] = [];
+      const contextById = new Map<string, ScanContext>();
+      const markets: PairSpreadSnapshot[] = [];
+      const poolSnapshots: PoolMarketSnapshot[] = [];
+      const topRoutes: RouteBreakdownSnapshot[] = [];
+
+      for (const context of contexts) {
+        let bestSpread: BestSpreadObservation | undefined;
+        let pairRoutes: BestSpreadObservation[] = [];
+        const found = await detectOpportunities({
+          pair: context.pair,
+          base: context.base,
+          quote: context.quote,
+          pools: context.pools,
+          basePriceUsd: context.basePriceUsd,
+          maxLoanUsd: this.config.strategy.maxLoanUsd,
+          minProfitUsd: this.config.strategy.minProfitUsd,
+          gasCostUsd: this.config.strategy.gasCostUsd,
+          preferredProvider: this.config.strategy.preferredProvider,
+          blockNumber: block,
+          maxCandidates: this.config.ai.maxCandidates,
+          quoteFn,
+          onBestSpread: (observed) => {
+            bestSpread = observed;
+          },
+          onObservedRoutes: (routes) => {
+            pairRoutes = routes;
+          },
+          debug: (message, meta) => logger.debug({ ...meta, message }, 'Detector'),
+        });
+        for (const opportunity of found) {
+          opportunities.push(opportunity);
+          contextById.set(opportunity.id, context);
+        }
+
+        for (const route of pairRoutes) {
+          topRoutes.push({
+            pair: context.pair.label,
+            buyPoolId: route.buyPoolId,
+            sellPoolId: route.sellPoolId,
+            buyVenue: route.buyVenue,
+            sellVenue: route.sellVenue,
+            provider: this.config.strategy.preferredProvider,
+            loanAmountUsd: route.loanAmountUsd,
+            spreadBps: route.spreadBps,
+            grossProfitUsd: route.grossProfitUsd,
+            flashFeeUsd: route.flashFeeUsd,
+            gasCostUsd: this.config.strategy.gasCostUsd,
+            netProfitUsd: route.netProfitUsd,
+          });
+        }
+
+        const now = Date.now();
+        markets.push({
+          pair: context.pair.label,
+          baseSymbol: context.base.symbol,
+          referencePriceUsd: context.basePriceUsd,
+          poolCount: context.pools.length,
+          ...(bestSpread
+            ? { bestRoute: `${bestSpread.buyVenue} → ${bestSpread.sellVenue}` }
+            : {}),
+          bestSpreadBps: bestSpread ? bestSpread.spreadBps : null,
+          bestNetProfitUsd: bestSpread ? bestSpread.netProfitUsd : null,
+          bestLoanUsd: bestSpread ? bestSpread.loanAmountUsd : null,
+          updatedAt: now,
+        });
+
+        for (const pool of context.pools) {
+          poolSnapshots.push({
+            id: pool.id,
+            pair: context.pair.label,
+            kind: pool.kind,
+            label: pool.label,
+            ...(pool.fee !== undefined ? { feeBps: pool.fee / 100 } : {}),
+            spotPriceUsd: this.impliedSpotPriceUsd(pool, context.base, context.quote),
+            active: isPoolActive(pool),
+            updatedAt: pool.updatedAt,
+          });
+        }
+      }
+
+      this.latestMarkets = markets;
+      this.latestPools = poolSnapshots;
+      this.latestTopRoutes = topRoutes
+        .sort((a, b) => b.netProfitUsd - a.netProfitUsd)
+        .slice(0, 8);
+
+      opportunities.sort((a, b) => b.expectedProfitUsd - a.expectedProfitUsd);
 
       this.scans++;
       this.lastError = undefined;
@@ -289,16 +609,19 @@ export class ArbEngine {
       const plans = new Map<string, ArbParams | null>();
       const planFor = (opportunity: Opportunity): ArbParams | null => {
         if (!plans.has(opportunity.id)) {
+          const context = contextById.get(opportunity.id);
           plans.set(
             opportunity.id,
-            buildArbPlan({
-              opportunity,
-              baseToken,
-              quoteToken,
-              basePriceUsd: this.lastPriceUsd,
-              slippageBps: this.config.strategy.slippageBps,
-              gasCostUsd: this.config.strategy.gasCostUsd,
-            }),
+            context
+              ? buildArbPlan({
+                  opportunity,
+                  baseToken: context.base,
+                  quoteToken: context.quote,
+                  basePriceUsd: context.basePriceUsd,
+                  slippageBps: this.config.strategy.slippageBps,
+                  gasCostUsd: this.config.strategy.gasCostUsd,
+                })
+              : null,
           );
         }
         return plans.get(opportunity.id) ?? null;
@@ -318,12 +641,15 @@ export class ArbEngine {
         );
 
         if (!buildFeatures) continue;
+        const context = contextById.get(opportunity.id);
+        if (!context) continue;
         try {
           const features = buildAiFeatures({
             opportunity,
-            pools: this.pools,
-            baseToken,
-            basePriceUsd: this.lastPriceUsd,
+            pools: context.pools,
+            baseToken: context.base,
+            basePriceUsd: context.basePriceUsd,
+            referencePriceUsd: reference,
             mode: this.config.mode,
             scanId,
             gasCostUsd: this.config.strategy.gasCostUsd,
@@ -415,18 +741,30 @@ export class ArbEngine {
         });
       }
 
-      if (selected) await this.maybeExecute(selected, planFor(selected));
+      if (selected) {
+        const context = contextById.get(selected.id);
+        await this.maybeExecute(
+          selected,
+          planFor(selected),
+          context?.basePriceUsd ?? this.lastPriceUsd,
+          ethPriceUsd,
+        );
+      }
     } catch (error) {
       this.lastError = errorMessage(error);
       logger.error({ error: this.lastError }, 'Scan failed');
     } finally {
       this.scanning = false;
+      await this.store.releaseScanLock();
+      void this.store.refreshSharedSnapshot();
     }
   }
 
   private async maybeExecute(
     opportunity: Opportunity,
     plan: ArbParams | null,
+    basePriceUsd: number,
+    ethPriceUsd: number,
   ): Promise<void> {
     if (!this.execution) return;
 
@@ -458,7 +796,7 @@ export class ArbEngine {
     }
 
     this.lastExecutionAt.set(key, Date.now());
-    const result = await this.execution.execute(opportunity, plan, this.lastPriceUsd);
+    const result = await this.execution.execute(opportunity, plan, basePriceUsd, ethPriceUsd);
     this.recordExecutionFeedback(opportunity, result);
     this.store.updateOpportunity(opportunity.id, {
       status: result.status,
@@ -471,16 +809,78 @@ export class ArbEngine {
     });
   }
 
+  private buildPoolSnapshots(pools: PoolState[]): PoolMarketSnapshot[] {
+    const pairById = new Map(this.config.pairs.map((pair) => [pair.id, pair]));
+    const snapshots: PoolMarketSnapshot[] = [];
+
+    for (const pool of pools) {
+      const pair = pool.pairId ? pairById.get(pool.pairId) : undefined;
+      const base = pair ? this.config.tokens[pair.base] : undefined;
+      const quote = pair ? this.config.tokens[pair.quote] : undefined;
+      snapshots.push({
+        id: pool.id,
+        pair: pair?.label ?? `${pool.token0Symbol}/${pool.token1Symbol}`,
+        kind: pool.kind,
+        label: pool.label,
+        ...(pool.fee !== undefined ? { feeBps: pool.fee / 100 } : {}),
+        spotPriceUsd:
+          base && quote ? this.impliedSpotPriceUsd(pool, base, quote) : 0,
+        active: isPoolActive(pool),
+        updatedAt: pool.updatedAt,
+      });
+    }
+
+    return snapshots;
+  }
+
+  private impliedSpotPriceUsd(
+    pool: PoolState,
+    base: TokenInfo,
+    quote: TokenInfo,
+  ): number {
+    const baseIsToken0 = pool.token0.toLowerCase() === base.address.toLowerCase();
+
+    if (pool.kind === 'univ3' && pool.sqrtPriceX96 && pool.sqrtPriceX96 > 0n) {
+      const decimals0 = baseIsToken0 ? base.decimals : quote.decimals;
+      const decimals1 = baseIsToken0 ? quote.decimals : base.decimals;
+      const token1PerToken0 = priceFromSqrtPriceX96(pool.sqrtPriceX96, decimals0, decimals1);
+      if (!Number.isFinite(token1PerToken0) || token1PerToken0 <= 0) return 0;
+      return baseIsToken0 ? token1PerToken0 : 1 / token1PerToken0;
+    }
+
+    if (
+      pool.reserve0 !== undefined &&
+      pool.reserve1 !== undefined &&
+      pool.reserve0 > 0n &&
+      pool.reserve1 > 0n
+    ) {
+      const reserveBase = Number(baseIsToken0 ? pool.reserve0 : pool.reserve1) / 10 ** base.decimals;
+      const reserveQuote =
+        Number(baseIsToken0 ? pool.reserve1 : pool.reserve0) / 10 ** quote.decimals;
+      if (reserveBase > 0 && Number.isFinite(reserveQuote / reserveBase)) {
+        return reserveQuote / reserveBase;
+      }
+    }
+
+    return 0;
+  }
+
   private async requotePersistence(
     pending: PendingPersistence,
-    quoteFn: ReturnType<typeof makeQuoteV3>,
+    quoteFn: ReturnType<typeof makeQuotePool>,
     block: bigint,
-    baseToken: TokenInfo,
   ): Promise<number | null> {
     const { opportunity } = pending;
     const buyLeg = opportunity.legs[0];
     const sellLeg = opportunity.legs[1];
     if (!buyLeg || !sellLeg) return null;
+
+    const baseToken = Object.values(this.config.tokens).find(
+      (token) => token.address.toLowerCase() === buyLeg.tokenIn.toLowerCase(),
+    );
+    if (!baseToken) return null;
+    const price = this.priceCache.get(baseToken.address.toLowerCase())?.price;
+    if (price === undefined || price <= 0) return null;
 
     const buyPool = this.pools.find((pool) => pool.id === buyLeg.poolId);
     const sellPool = this.pools.find((pool) => pool.id === sellLeg.poolId);
@@ -497,7 +897,7 @@ export class ArbEngine {
       10_000n,
     );
     const netProfit = final - loan - premium;
-    return (Number(netProfit) / 10 ** baseToken.decimals) * this.lastPriceUsd;
+    return (Number(netProfit) / 10 ** baseToken.decimals) * price;
   }
 
   private recordExecutionFeedback(opportunity: Opportunity, result: ExecutionResult): void {
@@ -567,101 +967,5 @@ export class ArbEngine {
       labelTs: Date.now(),
     };
     this.aiDataset.appendLabel(label);
-  }
-
-  private async demoScan(): Promise<void> {
-    if (!this.running) return;
-    this.scans++;
-
-    const opportunity = this.createDemoOpportunity();
-    this.store.addOpportunity(opportunity);
-
-    if (this.scans % 3 === 0) {
-      const confirmed = Math.random() > 0.12;
-      const trade: Trade = {
-        id: randomUUID(),
-        opportunityId: opportunity.id,
-        createdAt: Date.now(),
-        pair: opportunity.pair,
-        provider: opportunity.provider,
-        loanAmountUsd: opportunity.loanAmountUsd,
-        profitUsd: confirmed ? opportunity.expectedProfitUsd : 0,
-        gasCostUsd: 0.01 + Math.random() * 0.04,
-        status: confirmed ? 'confirmed' : 'reverted',
-        ...(confirmed ? {} : { error: 'Demo: simulated revert' }),
-      };
-      this.store.recordTrade(trade);
-      this.store.updateOpportunity(opportunity.id, {
-        status: confirmed ? 'confirmed' : 'reverted',
-      });
-    }
-  }
-
-  private createDemoOpportunity(): Opportunity {
-    const price = 3_000 + (Math.random() - 0.5) * 40;
-    const loanUsd = 5_000 + Math.random() * 20_000;
-    const spread = 4 + Math.random() * 18;
-    const loanRaw = BigInt(Math.round((loanUsd / price) * 1e18));
-    const halfSpread = BigInt(Math.max(1, Math.round(spread * 50)));
-    const midRaw = loanRaw + (loanRaw * halfSpread) / 1_000_000n;
-    const finalRaw = midRaw + (midRaw * halfSpread) / 1_000_000n;
-    const netRaw = finalRaw - loanRaw;
-    const expectedProfitUsd = (Number(netRaw) / 1e18) * price - 0.05;
-
-    const venues = [
-      { label: 'Uniswap V3 WETH/USDC 0.05%', fee: 500 },
-      { label: 'Uniswap V3 WETH/USDC 0.30%', fee: 3_000 },
-      { label: 'Aerodrome WETH/USDC volatile', fee: 3_000 },
-    ];
-    const buyIndex = Math.floor(Math.random() * venues.length);
-    let sellIndex = Math.floor(Math.random() * venues.length);
-    if (sellIndex === buyIndex) sellIndex = (sellIndex + 1) % venues.length;
-    const buy = venues[buyIndex]!;
-    const sell = venues[sellIndex]!;
-    const provider = Math.random() > 0.5 ? 'aave' : 'morpho';
-
-    return {
-      id: randomUUID(),
-      createdAt: Date.now(),
-      pair: 'WETH/USDC',
-      direction: `${buy.label} → ${sell.label}`,
-      buyVenue: buy.label,
-      sellVenue: sell.label,
-      provider,
-      loanToken: 'WETH',
-      loanAmount: loanRaw.toString(),
-      loanAmountUsd: (Number(loanRaw) / 1e18) * price,
-      expectedProfit: netRaw.toString(),
-      expectedProfitUsd,
-      spreadBps: spread,
-      gasCostUsd: 0.03,
-      status: 'detected',
-      legs: [
-        {
-          poolId: `demo-buy-${buy.fee}`,
-          kind: 'univ3',
-          venue: buy.label,
-          tokenIn: this.config.tokens.WETH.address,
-          tokenOut: this.config.tokens.USDC.address,
-          tokenInSymbol: 'WETH',
-          tokenOutSymbol: 'USDC',
-          amountIn: loanRaw.toString(),
-          amountOut: midRaw.toString(),
-          fee: buy.fee,
-        },
-        {
-          poolId: `demo-sell-${sell.fee}`,
-          kind: 'univ3',
-          venue: sell.label,
-          tokenIn: this.config.tokens.USDC.address,
-          tokenOut: this.config.tokens.WETH.address,
-          tokenInSymbol: 'USDC',
-          tokenOutSymbol: 'WETH',
-          amountIn: midRaw.toString(),
-          amountOut: finalRaw.toString(),
-          fee: sell.fee,
-        },
-      ],
-    };
   }
 }

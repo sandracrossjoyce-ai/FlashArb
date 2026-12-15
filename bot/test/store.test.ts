@@ -38,22 +38,22 @@ const opportunity: Opportunity = {
 };
 
 describe('Store', () => {
-  it('scopes history by bot mode so demo data cannot leak into paper', () => {
+  it('scopes history by bot mode so paper data cannot leak into live', async () => {
     const dir = makeDir();
 
-    const demo = new Store('demo', dir);
-    demo.addOpportunity(opportunity);
-    demo.flush();
-    expect(fs.existsSync(path.join(dir, 'store-demo.json'))).toBe(true);
-
     const paper = new Store('paper', dir);
-    expect(paper.opportunityCount).toBe(0);
+    paper.addOpportunity(opportunity);
+    await paper.flush();
+    expect(fs.existsSync(path.join(dir, 'store-paper.json'))).toBe(true);
 
-    const demoReloaded = new Store('demo', dir);
-    expect(demoReloaded.opportunityCount).toBe(1);
+    const live = new Store('live', dir);
+    expect(live.opportunityCount).toBe(0);
+
+    const paperReloaded = new Store('paper', dir);
+    expect(paperReloaded.opportunityCount).toBe(1);
   });
 
-  it('loads trades and totals from its own mode file', () => {
+  it('loads trades and totals from its own mode file', async () => {
     const dir = makeDir();
     const store = new Store('live', dir);
     store.recordTrade({
@@ -67,9 +67,38 @@ describe('Store', () => {
       gasCostUsd: 0.02,
       status: 'confirmed',
     });
-    store.flush();
+    await store.flush();
 
     const reloaded = new Store('live', dir);
     expect(reloaded.tradeCount).toBe(1);
+  });
+
+  it('initializes without external services and serves a local snapshot', async () => {
+    const dir = makeDir();
+    const store = new Store('paper', { runtimeDir: dir });
+    await store.init();
+    store.addOpportunity(opportunity);
+
+    const dashboard = await store.snapshotAsync({
+      online: true,
+      mode: 'paper',
+      dryRun: true,
+      chainId: 8453,
+      chainName: 'Base',
+      startedAt: Date.now(),
+      uptimeSec: 1,
+      poolCount: 0,
+      scans: 1,
+      opportunities: 1,
+      trades: 0,
+      paused: false,
+      version: 'test',
+    });
+
+    expect(dashboard.opportunities).toHaveLength(1);
+    expect(dashboard.status.mode).toBe('paper');
+    expect(await store.acquireScanLock(1_000)).toBe(true);
+    await store.releaseScanLock();
+    await store.close();
   });
 });

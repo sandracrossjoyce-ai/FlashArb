@@ -1,9 +1,9 @@
 export type Address = `0x${string}`;
 export type Hex = `0x${string}`;
 
-export type PoolKind = 'univ3' | 'univ2';
-export type ProviderName = 'aave' | 'morpho';
-export type BotMode = 'demo' | 'paper' | 'live';
+export type PoolKind = 'univ3' | 'univ2' | 'aerodrome';
+export type ProviderName = 'aave' | 'morpho' | 'balancer';
+export type BotMode = 'paper' | 'live';
 export type AiScorerMode = 'off' | 'shadow' | 'enforce';
 
 export interface AiOpportunityScore {
@@ -39,6 +39,9 @@ export interface PoolInfo {
   token0Symbol: string;
   token1Symbol: string;
   fee?: number;
+  stable?: boolean;
+  factory?: Address;
+  router?: Address;
   label: string;
 }
 
@@ -53,6 +56,9 @@ export interface RouteLeg {
   amountIn: string;
   amountOut: string;
   fee?: number;
+  stable?: boolean;
+  factory?: Address;
+  router?: Address;
 }
 
 export interface Opportunity {
@@ -115,6 +121,7 @@ export interface BotStatus {
   uptimeSec: number;
   lastBlock?: string;
   poolCount: number;
+  pairs?: string[];
   scans: number;
   opportunities: number;
   trades: number;
@@ -136,12 +143,84 @@ export interface PnlPoint {
   pnl: number;
 }
 
+export interface PoolMarketSnapshot {
+  id: string;
+  pair: string;
+  kind: PoolKind;
+  label: string;
+  feeBps?: number;
+  spotPriceUsd: number;
+  active: boolean;
+  updatedAt: number;
+}
+
+export interface PairSpreadSnapshot {
+  pair: string;
+  baseSymbol: string;
+  referencePriceUsd: number;
+  poolCount: number;
+  bestRoute?: string;
+  bestSpreadBps: number | null;
+  bestNetProfitUsd: number | null;
+  bestLoanUsd: number | null;
+  updatedAt: number;
+}
+
+export interface RouteBreakdownSnapshot {
+  pair: string;
+  buyPoolId: string;
+  sellPoolId: string;
+  buyVenue: string;
+  sellVenue: string;
+  provider: ProviderName;
+  loanAmountUsd: number;
+  spreadBps: number;
+  grossProfitUsd: number;
+  flashFeeUsd: number;
+  gasCostUsd: number;
+  netProfitUsd: number;
+}
+
+export interface SimulateQuoteRequest {
+  buyPoolId: string;
+  sellPoolId: string;
+  provider: ProviderName;
+  loanAmountUsd: number;
+}
+
+export interface SimulateQuoteResponse {
+  pair: string;
+  baseSymbol: string;
+  quoteSymbol: string;
+  buyVenue: string;
+  sellVenue: string;
+  provider: ProviderName;
+  loanAmountFormatted: string;
+  loanAmountUsd: number;
+  leg1OutFormatted: string;
+  leg2OutFormatted: string;
+  spreadBps: number;
+  grossProfitUsd: number;
+  flashFeeBps: number;
+  flashFeeUsd: number;
+  gasCostUsd: number;
+  netProfitUsd: number;
+  minProfitUsd: number;
+  slippageBps: number;
+  executable: boolean;
+  blockNumber?: string;
+  note?: string;
+}
+
 export interface DashboardData {
   status: BotStatus;
   stats: Stats;
   opportunities: Opportunity[];
   trades: Trade[];
   pnlSeries: PnlPoint[];
+  markets?: PairSpreadSnapshot[];
+  pools?: PoolMarketSnapshot[];
+  topRoutes?: RouteBreakdownSnapshot[];
   generatedAt: number;
 }
 
@@ -158,7 +237,7 @@ export interface SwapCall {
 }
 
 export interface ArbParams {
-  provider: 0 | 1;
+  provider: 0 | 1 | 2;
   asset: Address;
   amount: bigint;
   minProfit: bigint;

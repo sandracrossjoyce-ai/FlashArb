@@ -4,12 +4,17 @@ import type {
   AiFeaturesV1,
   AiOpportunityScore,
   AiScorerMode,
-  BotMode,
 } from '@fla/shared';
 import type { BotConfig } from '../config';
 import { logger } from '../logger';
 import { categoricalFeatureValues, numericFeatureValues } from './features';
-import { parseAiModel, predictProbability, type AiModel } from './model';
+import {
+  aiModelFeatureCount,
+  aiModelKind,
+  parseAiModel,
+  predictProbability,
+  type AiModel,
+} from './model';
 
 export interface AiScorerStatus {
   scorerMode: AiScorerMode;
@@ -38,18 +43,9 @@ export class AiScorer {
   private model?: AiModel;
   private lastError?: string;
 
-  constructor(
-    private readonly config: BotConfig['ai'],
-    mode: BotMode,
-  ) {
+  constructor(private readonly config: BotConfig['ai']) {
     if (config.scorerMode === 'off') {
       this.model = undefined;
-      return;
-    }
-
-    if (mode === 'demo') {
-      // Demo opportunities are synthetic; a model trained on them would teach
-      // the bot nothing about real Base market structure.
       return;
     }
 
@@ -67,8 +63,9 @@ export class AiScorer {
       logger.info(
         {
           modelVersion: this.model.version,
+          kind: aiModelKind(this.model),
           target: this.model.target,
-          features: this.model.numeric.length + this.model.categorical.length,
+          features: aiModelFeatureCount(this.model),
         },
         'AI scorer loaded',
       );

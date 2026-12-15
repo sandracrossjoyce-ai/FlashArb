@@ -7,8 +7,7 @@ interface StatusPanelProps {
 }
 
 export function StatusPanel({ status, generatedAt }: StatusPanelProps) {
-  const modeLabel =
-    status.mode === 'live' ? 'LIVE' : status.mode === 'paper' ? 'PAPER' : 'DEMO';
+  const modeLabel = status.mode === 'live' ? 'LIVE' : 'PAPER';
 
   return (
     <section className="panel status-panel">

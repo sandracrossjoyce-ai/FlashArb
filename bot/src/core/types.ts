@@ -5,6 +5,15 @@ export interface PoolState extends PoolInfo {
   sqrtPriceX96?: bigint;
   liquidity?: bigint;
   tick?: number;
+  /** Initialized ticks are multiples of this spacing (1, 10, 60, or 200). */
+  tickSpacing?: number;
+  /** Initialized ticks in the loaded window: tick -> liquidityNet. */
+  ticks?: Map<number, bigint>;
+  /** Initialized ticks grouped by bitmap word, ascending within each word. */
+  tickWords?: Map<number, number[]>;
+  tickRangeMin?: number;
+  tickRangeMax?: number;
+  ticksUpdatedAt?: number;
   reserve0?: bigint;
   reserve1?: bigint;
   updatedAt: number;

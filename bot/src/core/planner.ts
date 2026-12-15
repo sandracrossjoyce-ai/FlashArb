@@ -7,6 +7,7 @@ import {
   type Address,
   type ArbParams,
   type Opportunity,
+  type RouteLeg,
   type SwapCall,
   type TokenInfo,
 } from '@fla/shared';
@@ -28,6 +29,60 @@ function sameAddress(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
+function toSwapCall(
+  leg: RouteLeg,
+  tokenIn: Address,
+  tokenOut: Address,
+  minAmountOut: bigint,
+  v3RouterOverride?: Address,
+): SwapCall | null {
+  if (minAmountOut <= 0n) return null;
+
+  if (leg.kind === 'univ3') {
+    if (leg.fee === undefined) return null;
+    return {
+      kind: SWAP_KIND.uniswapV3,
+      router: leg.router ?? v3RouterOverride ?? BASE_ADDRESSES.uniswapV3SwapRouter02,
+      tokenIn,
+      tokenOut,
+      amountIn: 0n,
+      minAmountOut,
+      fee: leg.fee,
+      stable: false,
+      factory: ZERO_ADDRESS,
+    };
+  }
+
+  if (leg.kind === 'univ2') {
+    return {
+      kind: SWAP_KIND.uniswapV2,
+      router: leg.router ?? BASE_ADDRESSES.sushiV2Router,
+      tokenIn,
+      tokenOut,
+      amountIn: 0n,
+      minAmountOut,
+      fee: 0,
+      stable: false,
+      factory: ZERO_ADDRESS,
+    };
+  }
+
+  const factory = leg.factory ?? BASE_ADDRESSES.aerodromeFactory;
+  if (factory === ZERO_ADDRESS) return null;
+
+  return {
+    kind: SWAP_KIND.aerodrome,
+    router: leg.router ?? BASE_ADDRESSES.aerodromeRouter,
+    tokenIn,
+    tokenOut,
+    amountIn: 0n,
+    minAmountOut,
+    fee: 0,
+    stable: leg.stable ?? false,
+    factory,
+  };
+}
+
 /**
  * Convert a detected opportunity into the exact calldata shape the executor
  * expects. Returns null if the route cannot satisfy the on-chain profit gate.
@@ -39,7 +94,6 @@ export function buildArbPlan(input: PlanInput): ArbParams | null {
   const buyLeg = opportunity.legs[0];
   const sellLeg = opportunity.legs[1];
   if (!buyLeg || !sellLeg) return null;
-  if (buyLeg.fee === undefined || sellLeg.fee === undefined) return null;
 
   if (
     !sameAddress(buyLeg.tokenIn, baseToken.address) ||
@@ -74,35 +128,27 @@ export function buildArbPlan(input: PlanInput): ArbParams | null {
   const minProfit = minOutFinal - owed - gasBufferRaw;
   if (minProfit <= 0n) return null;
 
-  const router = input.router ?? BASE_ADDRESSES.uniswapV3SwapRouter02;
   const deadline = BigInt(
     Math.floor((input.nowMs ?? Date.now()) / 1000) + (input.deadlineSeconds ?? 90),
   );
 
-  const swaps: SwapCall[] = [
-    {
-      kind: SWAP_KIND.uniswapV3,
-      router,
-      tokenIn: baseToken.address,
-      tokenOut: quoteToken.address,
-      amountIn: 0n,
-      minAmountOut: minOutFirst,
-      fee: buyLeg.fee,
-      stable: false,
-      factory: ZERO_ADDRESS,
-    },
-    {
-      kind: SWAP_KIND.uniswapV3,
-      router,
-      tokenIn: quoteToken.address,
-      tokenOut: baseToken.address,
-      amountIn: 0n,
-      minAmountOut: minOutFinal,
-      fee: sellLeg.fee,
-      stable: false,
-      factory: ZERO_ADDRESS,
-    },
-  ];
+  const firstSwap = toSwapCall(
+    buyLeg,
+    baseToken.address,
+    quoteToken.address,
+    minOutFirst,
+    input.router,
+  );
+  const secondSwap = toSwapCall(
+    sellLeg,
+    quoteToken.address,
+    baseToken.address,
+    minOutFinal,
+    input.router,
+  );
+  if (!firstSwap || !secondSwap) return null;
+
+  const swaps: SwapCall[] = [firstSwap, secondSwap];
 
   return {
     provider: PROVIDER_INDEX[opportunity.provider],

@@ -19,6 +19,24 @@ export function getAmountOutV2(
   return (amountInWithFee * reserveOut) / (reserveIn * BPS + amountInWithFee);
 }
 
+/**
+ * Aerodrome V2 volatile (`stable = false`) output. Matches Aerodrome Pool.sol:
+ * integer fee deduction on `amountIn` before constant-product division.
+ */
+export function getAmountOutAerodromeVolatile(
+  amountIn: bigint,
+  reserveIn: bigint,
+  reserveOut: bigint,
+  feeBps = 30n,
+): bigint {
+  if (amountIn <= 0n || reserveIn <= 0n || reserveOut <= 0n) return 0n;
+  if (feeBps < 0n || feeBps >= BPS) return 0n;
+
+  const amountInAfterFee = amountIn - (amountIn * feeBps) / BPS;
+  if (amountInAfterFee <= 0n) return 0n;
+  return (amountInAfterFee * reserveOut) / (reserveIn + amountInAfterFee);
+}
+
 export interface TwoPoolResult {
   amountOut: bigint;
   profit: bigint;

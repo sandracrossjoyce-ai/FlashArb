@@ -12,6 +12,8 @@ async function main(): Promise<void> {
       minProfitUsd: config.strategy.minProfitUsd,
       maxLoanUsd: config.strategy.maxLoanUsd,
       preferredProvider: config.strategy.preferredProvider,
+      storage: config.databaseUrl ? 'postgres' : 'json',
+      cache: config.redisUrl ? 'redis' : 'none',
     },
     'Starting flash arb bot',
   );

@@ -137,10 +137,9 @@ code {
   white-space: nowrap;
 }
 
-.mode-demo {
-  color: #9ec2ff;
-  background: rgba(92, 156, 255, 0.1);
-  border-color: rgba(92, 156, 255, 0.3);
+.mode-offline {
+  color: var(--muted);
+  border-color: var(--line-strong);
 }
 
 .mode-paper {
@@ -165,6 +164,12 @@ code {
   color: #7fd8ff;
   background: rgba(80, 190, 255, 0.08);
   border-color: rgba(80, 190, 255, 0.28);
+}
+
+.provider-balancer {
+  color: #b8f34a;
+  background: rgba(184, 243, 74, 0.08);
+  border-color: rgba(184, 243, 74, 0.28);
 }
 
 .dot {
@@ -676,5 +681,123 @@ th.num {
 
   .stat-value {
     font-size: 22px;
+  }
+}
+
+/* Profit simulator */
+.sim-controls {
+  display: grid;
+  grid-template-columns: minmax(110px, 0.8fr) minmax(0, 1.4fr) auto minmax(0, 1.4fr) minmax(150px, 1fr) minmax(110px, 0.8fr);
+  gap: 10px;
+  align-items: end;
+}
+
+.sim-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.sim-field select,
+.sim-field input {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 13px;
+  font-family: inherit;
+}
+
+.sim-swap-wrap {
+  display: flex;
+  align-items: flex-end;
+}
+
+.sim-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+  align-items: center;
+}
+
+.sim-btn,
+.sim-chip {
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--panel-2);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sim-btn:hover,
+.sim-chip:hover {
+  border-color: var(--accent);
+}
+
+.sim-chip.active {
+  color: var(--positive);
+  border-color: rgba(184, 243, 74, 0.45);
+  background: rgba(184, 243, 74, 0.08);
+}
+
+.sim-result {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.sim-summary {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  align-items: center;
+}
+
+.sim-big {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.sim-breakdown {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+}
+
+.sim-breakdown dt {
+  color: var(--muted);
+  font-size: 11px;
+  margin-bottom: 3px;
+}
+
+.sim-breakdown dd {
+  margin: 0;
+  font-size: 13px;
+}
+
+@media (max-width: 960px) {
+  .sim-controls {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sim-summary,
+  .sim-breakdown {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

@@ -3,6 +3,7 @@ import {
   applySlippage,
   ceilDiv,
   findOptimalV2Arb,
+  getAmountOutAerodromeVolatile,
   getAmountOutV2,
   priceFromSqrtPriceX96,
   twoPoolProfit,
@@ -17,6 +18,14 @@ describe('Uniswap V2 math', () => {
     expect(out).toBeLessThan(1_000n * E18);
     expect(getAmountOutV2(0n, 1n, 1n)).toBe(0n);
     expect(getAmountOutV2(1n, 0n, 1n)).toBe(0n);
+  });
+
+  it('computes Aerodrome volatile output matching Pool.sol fee deduction', () => {
+    // 1000 input, 30 bps fee -> 997 after fee; (997 * 1_000_000) / (1_000_000 + 997)
+    const out = getAmountOutAerodromeVolatile(1_000n, 1_000_000n, 1_000_000n, 30n);
+    expect(out).toBe((997n * 1_000_000n) / 1_000_997n);
+    expect(getAmountOutAerodromeVolatile(0n, 1n, 1n)).toBe(0n);
+    expect(getAmountOutAerodromeVolatile(1n, 0n, 1n)).toBe(0n);
   });
 
   it('computes a profitable two-pool round trip', () => {

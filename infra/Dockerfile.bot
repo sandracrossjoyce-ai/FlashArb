@@ -29,7 +29,8 @@ COPY --from=build /app/bot/dist ./bot/dist
 WORKDIR /app/bot
 EXPOSE 8787
 
-# The bot writes runtime/store.json; mount a volume to keep it across restarts.
+# The bot writes runtime/store.json in JSON mode; mount a volume to keep it
+# across restarts. Postgres/Redis are used when DATABASE_URL/REDIS_URL are set.
 VOLUME ["/app/bot/runtime"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

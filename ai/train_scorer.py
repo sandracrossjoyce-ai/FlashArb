@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
-"""Train the Phase-1 arbitrage opportunity scorer.
+"""Train the arbitrage opportunity scorer.
 
 Reads the bot's append-only JSONL files, joins features to outcome labels, uses
-chronological train/calibration/validation splits, fits logistic regression,
-optionally Platt-calibrates it, and exports the plain-JSON model consumed by
-bot/src/ai/model.ts.
+chronological train/calibration/validation splits, fits either L2 logistic
+regression (schema v1) or a gradient-boosted tree ensemble (schema v2), and
+exports the plain-JSON model consumed by bot/src/ai/model.ts.
 
 Example:
     python ai/train_scorer.py \
       --features runtime/ai/features-paper.jsonl \
       --labels runtime/ai/labels-paper.jsonl \
       --out models/scorer-v1.json
+
+    python ai/train_scorer.py \
+      --features runtime/ai/features-paper.jsonl \
+      --labels runtime/ai/labels-paper.jsonl \
+      --algo gbdt \
+      --out models/scorer-gbdt.json
 
 No exchange keys, RPC credentials, or live bot access are needed.
 """
@@ -28,8 +34,10 @@ from typing import Any, Iterable
 
 try:
     import numpy as np
+    from sklearn.ensemble import GradientBoostingClassifier
     from sklearn.linear_model import LogisticRegression
     from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
+    from sklearn.utils.class_weight import compute_sample_weight
 except ImportError as exc:  # pragma: no cover - environment dependent
     raise SystemExit(
         "Could not import the training dependencies. Install them with "
@@ -419,6 +427,117 @@ def json_safe(value: Any) -> Any:
     return value
 
 
+def fit_logistic(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_calibration: np.ndarray | None,
+    y_calibration: np.ndarray | None,
+    regularization: float,
+) -> dict[str, Any]:
+    base = LogisticRegression(
+        C=regularization,
+        class_weight="balanced",
+        solver="lbfgs",
+        max_iter=2000,
+        random_state=0,
+    )
+    base.fit(x_train, y_train)
+    weights = base.coef_[0].astype(float).copy()
+    intercept = float(base.intercept_[0])
+    calibrated = x_calibration is not None and y_calibration is not None
+
+    if calibrated:
+        logits = base.decision_function(x_calibration).reshape(-1, 1)
+        platt = LogisticRegression(C=1e6, solver="lbfgs", max_iter=2000, random_state=0)
+        platt.fit(logits, y_calibration)
+        slope = float(platt.coef_[0, 0])
+        offset = float(platt.intercept_[0])
+        # Platt scaling is sigmoid(a * logit + b), so it folds exactly into the
+        # exported linear weights and intercept. TypeScript stays dependency-free.
+        weights *= slope
+        intercept = intercept * slope + offset
+
+    def probabilities(matrix: np.ndarray) -> np.ndarray:
+        return sigmoid(matrix @ weights + intercept)
+
+    return {
+        "weights": weights,
+        "intercept": intercept,
+        "calibrated": calibrated,
+        "probabilities": probabilities,
+    }
+
+
+def export_tree(estimator: Any) -> dict[str, Any]:
+    tree = estimator.tree_
+    nodes: list[dict[str, Any]] = []
+    for index in range(tree.node_count):
+        left = int(tree.children_left[index])
+        right = int(tree.children_right[index])
+        if left == -1 and right == -1:
+            nodes.append({"value": float(tree.value[index][0][0])})
+        else:
+            nodes.append(
+                {
+                    "feature": int(tree.feature[index]),
+                    "threshold": float(tree.threshold[index]),
+                    "left": left,
+                    "right": right,
+                }
+            )
+    return {"nodes": nodes}
+
+
+def fit_gbdt(
+    x_train: np.ndarray,
+    y_train: np.ndarray,
+    x_calibration: np.ndarray | None,
+    y_calibration: np.ndarray | None,
+    trees: int,
+    max_depth: int,
+    learning_rate: float,
+    min_samples_leaf: int,
+    subsample: float,
+) -> dict[str, Any]:
+    base = GradientBoostingClassifier(
+        n_estimators=trees,
+        learning_rate=learning_rate,
+        max_depth=max_depth,
+        min_samples_leaf=min_samples_leaf,
+        subsample=subsample,
+        random_state=0,
+    )
+    base.fit(x_train, y_train, sample_weight=compute_sample_weight("balanced", y_train))
+
+    estimators = [estimator[0] for estimator in base.estimators_]
+    first = x_train[:1]
+    raw_first = float(base.decision_function(first)[0])
+    leaf_sum = sum(float(estimator.predict(first)[0]) for estimator in estimators)
+    base_score = raw_first - float(base.learning_rate) * leaf_sum
+
+    slope = 1.0
+    offset = 0.0
+    calibrated = x_calibration is not None and y_calibration is not None
+    if calibrated:
+        logits = base.decision_function(x_calibration).reshape(-1, 1)
+        platt = LogisticRegression(C=1e6, solver="lbfgs", max_iter=2000, random_state=0)
+        platt.fit(logits, y_calibration)
+        slope = float(platt.coef_[0, 0])
+        offset = float(platt.intercept_[0])
+
+    def probabilities(matrix: np.ndarray) -> np.ndarray:
+        return sigmoid(slope * base.decision_function(matrix) + offset)
+
+    return {
+        "estimators": estimators,
+        "base_score": base_score,
+        "learning_rate": float(base.learning_rate),
+        "calibration": (slope, offset),
+        "calibrated": calibrated,
+        "probabilities": probabilities,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features", type=Path, required=True)
@@ -431,7 +550,35 @@ def main() -> None:
     parser.add_argument("--min-expected-net", type=float, default=0.25)
     parser.add_argument("--C", dest="regularization", type=float, default=1.0)
     parser.add_argument("--no-calibrate", action="store_true")
+    parser.add_argument(
+        "--algo",
+        choices=["logreg", "gbdt"],
+        default="logreg",
+        help="Model family. logreg exports schema v1; gbdt exports schema v2.",
+    )
+    parser.add_argument("--trees", type=int, default=200, help="GBDT boosting rounds")
+    parser.add_argument("--max-depth", type=int, default=3, help="GBDT tree depth")
+    parser.add_argument(
+        "--learning-rate", type=float, default=0.05, help="GBDT shrinkage"
+    )
+    parser.add_argument(
+        "--min-samples-leaf", type=int, default=20, help="GBDT minimum leaf samples"
+    )
+    parser.add_argument(
+        "--subsample", type=float, default=1.0, help="GBDT row sampling fraction"
+    )
     args = parser.parse_args()
+
+    if args.trees < 1:
+        raise SystemExit("--trees must be >= 1")
+    if args.max_depth < 1:
+        raise SystemExit("--max-depth must be >= 1")
+    if args.learning_rate <= 0:
+        raise SystemExit("--learning-rate must be > 0")
+    if args.min_samples_leaf < 1:
+        raise SystemExit("--min-samples-leaf must be >= 1")
+    if not 0 < args.subsample <= 1:
+        raise SystemExit("--subsample must be in (0, 1]")
 
     rows = join_dataset(load_jsonl(args.features), load_jsonl(args.labels), args.target)
     if len(rows) < args.min_rows:
@@ -448,70 +595,53 @@ def main() -> None:
     x_validation = design.transform(validation)
     y_validation = np.array([row["target"] for row in validation], dtype=int)
 
-    base = LogisticRegression(
-        C=args.regularization,
-        class_weight="balanced",
-        solver="lbfgs",
-        max_iter=2000,
-        random_state=0,
+    x_calibration = design.transform(calibration) if calibration is not None else None
+    y_calibration = (
+        np.array([row["target"] for row in calibration], dtype=int)
+        if calibration is not None
+        else None
     )
-    base.fit(x_train, y_train)
-    weights = base.coef_[0].astype(float).copy()
-    intercept = float(base.intercept_[0])
 
-    calibrated = calibration is not None
-    if calibration is not None:
-        x_calibration = design.transform(calibration)
-        y_calibration = np.array([row["target"] for row in calibration], dtype=int)
-        logits = base.decision_function(x_calibration).reshape(-1, 1)
-        platt = LogisticRegression(C=1e6, solver="lbfgs", max_iter=2000, random_state=0)
-        platt.fit(logits, y_calibration)
-        slope = float(platt.coef_[0, 0])
-        offset = float(platt.intercept_[0])
-        # Platt scaling is sigmoid(a * logit + b), so it folds exactly into the
-        # exported linear weights and intercept. TypeScript stays dependency-free.
-        weights *= slope
-        intercept = intercept * slope + offset
+    if args.algo == "logreg":
+        fitted = fit_logistic(
+            x_train, y_train, x_calibration, y_calibration, args.regularization
+        )
+    else:
+        fitted = fit_gbdt(
+            x_train,
+            y_train,
+            x_calibration,
+            y_calibration,
+            trees=args.trees,
+            max_depth=args.max_depth,
+            learning_rate=args.learning_rate,
+            min_samples_leaf=args.min_samples_leaf,
+            subsample=args.subsample,
+        )
+    probabilities = fitted["probabilities"]
 
-    validation_probabilities = sigmoid(x_validation @ weights + intercept)
+    validation_probabilities = probabilities(x_validation)
     metrics = classification_metrics(y_validation, validation_probabilities)
 
     threshold_rows = calibration if calibration is not None else train
-    threshold_probabilities = sigmoid(design.transform(threshold_rows) @ weights + intercept)
+    threshold_probabilities = probabilities(design.transform(threshold_rows))
     threshold = choose_threshold(threshold_rows, threshold_probabilities, args.min_expected_net)
 
     baseline = baseline_policy(validation)
     learned = model_policy(validation, validation_probabilities, threshold, args.min_expected_net)
 
-    numeric_terms = []
-    for index, term in enumerate(design.numeric):
-        numeric_terms.append({**term, "weight": float(weights[index])})
-
-    categorical_terms = []
-    column_index = len(design.numeric)
-    for name in CATEGORICAL_FEATURES:
-        values: dict[str, float] = {}
-        other = 0.0
-        for category in design.categories[name]:
-            coefficient = float(weights[column_index])
-            column_index += 1
-            if category == OTHER:
-                other = coefficient
-            else:
-                values[category] = coefficient
-        categorical_terms.append({"name": name, "values": values, "other": other})
-
     generated_at = datetime.now(timezone.utc).isoformat()
     training = {
         "generatedAt": generated_at,
         "target": args.target,
+        "algo": args.algo,
         "rows": len(rows),
         "positiveRate": float(np.mean([row["target"] for row in rows])),
         "trainRows": len(train),
         "calibrationRows": len(calibration) if calibration is not None else 0,
         "validationRows": len(validation),
-        "calibrated": calibrated,
-        "regularizationC": args.regularization,
+        "calibrated": bool(fitted["calibrated"]),
+        "classWeight": "balanced",
         "minCategoryCount": args.min_category_count,
         "minExpectedNetUsd": args.min_expected_net,
         "validationMetrics": metrics,
@@ -520,16 +650,84 @@ def main() -> None:
         "numericFeatures": NUMERIC_FEATURES,
         "categoricalFeatures": CATEGORICAL_FEATURES,
     }
-    model = {
-        "schemaVersion": 1,
-        "version": f"logreg-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
-        "target": {"persisted": "persisted", "sim": "simulated", "landed": "landed"}[args.target],
-        "intercept": intercept,
-        "numeric": numeric_terms,
-        "categorical": categorical_terms,
-        "threshold": threshold,
-        "training": training,
-    }
+
+    if args.algo == "logreg":
+        training["regularizationC"] = args.regularization
+        weights = fitted["weights"]
+        intercept = fitted["intercept"]
+
+        numeric_terms = []
+        for index, term in enumerate(design.numeric):
+            numeric_terms.append({**term, "weight": float(weights[index])})
+
+        categorical_terms = []
+        column_index = len(design.numeric)
+        for name in CATEGORICAL_FEATURES:
+            values: dict[str, float] = {}
+            other = 0.0
+            for category in design.categories[name]:
+                coefficient = float(weights[column_index])
+                column_index += 1
+                if category == OTHER:
+                    other = coefficient
+                else:
+                    values[category] = coefficient
+            categorical_terms.append({"name": name, "values": values, "other": other})
+
+        model = {
+            "schemaVersion": 1,
+            "version": f"logreg-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+            "target": {"persisted": "persisted", "sim": "simulated", "landed": "landed"}[
+                args.target
+            ],
+            "intercept": intercept,
+            "numeric": numeric_terms,
+            "categorical": categorical_terms,
+            "threshold": threshold,
+            "training": training,
+        }
+    else:
+        training["gbdt"] = {
+            "trees": args.trees,
+            "maxDepth": args.max_depth,
+            "learningRate": args.learning_rate,
+            "minSamplesLeaf": args.min_samples_leaf,
+            "subsample": args.subsample,
+            "baseScore": fitted["base_score"],
+        }
+        slope, offset = fitted["calibration"]
+
+        numeric_features = [
+            {
+                "name": term["name"],
+                "fill": term["fill"],
+                "mean": term["mean"],
+                "scale": term["scale"],
+            }
+            for term in design.numeric
+        ]
+        categorical_features = [
+            {"name": name, "values": design.categories[name]} for name in CATEGORICAL_FEATURES
+        ]
+
+        model = {
+            "schemaVersion": 2,
+            "kind": "gbdt",
+            "version": f"gbdt-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}",
+            "target": {"persisted": "persisted", "sim": "simulated", "landed": "landed"}[
+                args.target
+            ],
+            "features": {
+                "numeric": numeric_features,
+                "categorical": categorical_features,
+            },
+            "trees": [export_tree(estimator) for estimator in fitted["estimators"]],
+            "baseScore": fitted["base_score"],
+            "learningRate": fitted["learning_rate"],
+            "calibration": {"slope": slope, "offset": offset},
+            "threshold": threshold,
+            "training": training,
+        }
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(
@@ -543,7 +741,7 @@ def main() -> None:
     print(f"Wrote model:  {args.out}")
     print(f"Wrote metrics: {metrics_out}")
     print(
-        f"Rows={len(rows)} positives={sum(row['target'] for row in rows)} "
+        f"Algo={args.algo} rows={len(rows)} positives={sum(row['target'] for row in rows)} "
         f"train={len(train)} calibration={len(calibration) if calibration else 0} "
         f"validation={len(validation)}"
     )

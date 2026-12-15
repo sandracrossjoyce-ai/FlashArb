@@ -17,6 +17,8 @@ export interface FeatureInput {
   pools: PoolState[];
   baseToken: TokenInfo;
   basePriceUsd: number;
+  /** Optional market-regime reference (usually WETH). Defaults to basePriceUsd. */
+  referencePriceUsd?: number;
   mode: BotMode;
   scanId: string;
   gasCostUsd: number;
@@ -53,6 +55,8 @@ function poolFeatures(
       ? { sqrtPriceX96: pool.sqrtPriceX96.toString() }
       : {}),
     ...(pool?.liquidity !== undefined ? { liquidityRaw: pool.liquidity.toString() } : {}),
+    ...(pool?.reserve0 !== undefined ? { token0BalanceRaw: pool.reserve0.toString() } : {}),
+    ...(pool?.reserve1 !== undefined ? { token1BalanceRaw: pool.reserve1.toString() } : {}),
   };
 }
 
@@ -67,17 +71,37 @@ function quoteShortfallBps(
   amountIn: bigint,
   amountOut: bigint,
 ): number | null {
-  if (!pool?.sqrtPriceX96 || amountIn <= 0n || amountOut <= 0n) return null;
+  if (!pool || amountIn <= 0n || amountOut <= 0n) return null;
 
-  const sqrt = Number(pool.sqrtPriceX96) / 2 ** 96;
-  const price = sqrt * sqrt;
-  if (!Number.isFinite(price) || price <= 0) return null;
+  let spotRaw: number;
+  if (pool.sqrtPriceX96) {
+    const sqrt = Number(pool.sqrtPriceX96) / 2 ** 96;
+    const price = sqrt * sqrt;
+    if (!Number.isFinite(price) || price <= 0) return null;
 
-  const amountInNumber = Number(amountIn);
-  const spotRaw =
-    tokenIn.toLowerCase() === pool.token0.toLowerCase()
-      ? amountInNumber * price
-      : amountInNumber / price;
+    const amountInNumber = Number(amountIn);
+    spotRaw =
+      tokenIn.toLowerCase() === pool.token0.toLowerCase()
+        ? amountInNumber * price
+        : amountInNumber / price;
+  } else if (
+    !pool.stable &&
+    pool.reserve0 !== undefined &&
+    pool.reserve1 !== undefined &&
+    pool.reserve0 > 0n &&
+    pool.reserve1 > 0n
+  ) {
+    const isToken0 = tokenIn.toLowerCase() === pool.token0.toLowerCase();
+    const reserveIn = Number(isToken0 ? pool.reserve0 : pool.reserve1);
+    const reserveOut = Number(isToken0 ? pool.reserve1 : pool.reserve0);
+    if (!Number.isFinite(reserveIn) || !Number.isFinite(reserveOut) || reserveIn <= 0) {
+      return null;
+    }
+    spotRaw = (Number(amountIn) * reserveOut) / reserveIn;
+  } else {
+    return null;
+  }
+
   const feePpm = pool.fee ?? 0;
   const spotAfterFee = spotRaw * (1 - feePpm / 1_000_000);
   if (!Number.isFinite(spotAfterFee) || spotAfterFee <= 0) return null;
@@ -194,7 +218,7 @@ export function buildAiFeatures(input: FeatureInput): AiFeaturesV1 {
     gasCostBps,
     baseFeeGwei: input.baseFeeGwei,
 
-    wethPriceUsd: input.basePriceUsd,
+    wethPriceUsd: input.referencePriceUsd ?? input.basePriceUsd,
     wethMomentumBps5m: priceStats?.momentumBps ?? null,
     wethVolatilityBps5m: priceStats?.volatilityBps ?? null,
     spreadMeanBps: spreadStats?.meanBps ?? null,

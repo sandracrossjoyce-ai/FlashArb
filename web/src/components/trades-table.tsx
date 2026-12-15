@@ -1,5 +1,5 @@
 import type { Trade } from '@fla/shared';
-import { formatUsd, shortHash, timeAgo } from '@fla/shared';
+import { PROVIDER_LABELS, formatUsd, shortHash, timeAgo } from '@fla/shared';
 
 interface TradesTableProps {
   trades: Trade[];
@@ -41,7 +41,7 @@ export function TradesTable({ trades, now }: TradesTableProps) {
                   <td>{trade.pair}</td>
                   <td>
                     <span className={`pill provider-${trade.provider}`}>
-                      {trade.provider === 'aave' ? 'Aave V3' : 'Morpho'}
+                      {PROVIDER_LABELS[trade.provider]}
                     </span>
                   </td>
                   <td className="num">{formatUsd(trade.loanAmountUsd)}</td>

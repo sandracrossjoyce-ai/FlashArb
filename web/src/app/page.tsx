@@ -1,8 +1,12 @@
 'use client';
 
+import { useState } from 'react';
+import type { RouteBreakdownSnapshot } from '@fla/shared';
 import { useDashboard } from '@/lib/use-dashboard';
 import { formatUsd } from '@fla/shared';
 import { PnlChart } from '@/components/pnl-chart';
+import { MarketPanel } from '@/components/market-panel';
+import { ProfitSimulator } from '@/components/profit-simulator';
 import { OpportunitiesTable } from '@/components/opportunities-table';
 import { StatCard } from '@/components/stat-card';
 import { StatusPanel } from '@/components/status-panel';
@@ -11,8 +15,10 @@ import { WalletBar } from '@/components/wallet-bar';
 
 export default function Page() {
   const { data, isLoading, error } = useDashboard();
+  const [selectedRoute, setSelectedRoute] = useState<RouteBreakdownSnapshot | null>(null);
   const now = data?.generatedAt ?? Date.now();
   const offline = !data || !data.status.online;
+  const mode = data?.status.mode ?? 'live';
 
   return (
     <main className="shell">
@@ -27,7 +33,7 @@ export default function Page() {
           </div>
         </div>
         <div className="topbar-right">
-          <span className={`pill ${offline ? 'mode-live' : 'mode-paper'}`}>
+          <span className={`pill ${offline ? 'mode-offline' : `mode-${mode}`}`}>
             <span className={`dot ${offline ? 'offline' : 'online'}`} />
             {offline ? 'bot offline' : 'streaming'}
           </span>
@@ -94,8 +100,8 @@ export default function Page() {
 
           <section className="panel market-strip">
             <div>
-              <span className="stat-label">Pair</span>
-              <strong>WETH / USDC</strong>
+              <span className="stat-label">Pairs</span>
+              <strong>{data.status.pairs?.join(' · ') ?? '—'}</strong>
             </div>
             <div>
               <span className="stat-label">Pools tracked</span>
@@ -103,7 +109,7 @@ export default function Page() {
             </div>
             <div>
               <span className="stat-label">Flash providers</span>
-              <strong>Aave · Morpho</strong>
+              <strong>Aave · Morpho · Balancer</strong>
             </div>
             <div>
               <span className="stat-label">Risk</span>
@@ -113,6 +119,14 @@ export default function Page() {
             </div>
           </section>
 
+          <ProfitSimulator pools={data.pools ?? []} preset={selectedRoute} />
+          <MarketPanel
+            markets={data.markets ?? []}
+            pools={data.pools ?? []}
+            topRoutes={data.topRoutes ?? []}
+            now={now}
+            onSelectRoute={setSelectedRoute}
+          />
           <OpportunitiesTable opportunities={data.opportunities} now={now} />
           <TradesTable trades={data.trades} now={now} />
 
@@ -122,7 +136,7 @@ export default function Page() {
               behind.
             </span>
             <span className="muted">
-              Not investment advice. Verify every address before enabling live mode.
+              Not investment advice. Verify every address before arming live execution.
             </span>
           </footer>
         </>

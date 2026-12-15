@@ -32,6 +32,30 @@ export function createPublicClientFor(config: BotConfig) {
 
 export type BotPublicClient = ReturnType<typeof createPublicClientFor>;
 
+/**
+ * Dedicated subscription client. `watchBlocks` requires a statically
+ * WebSocket-typed transport, so the fallback transport on the main client
+ * cannot be used for `eth_subscribe`.
+ */
+export function createWsClientFor(config: BotConfig) {
+  if (config.chainId !== base.id) {
+    throw new Error(`This MVP only supports Base (${base.id}); got chain ${config.chainId}`);
+  }
+  if (!config.wsUrl) throw new Error('WS_URL is required for block subscriptions');
+
+  return createPublicClient({
+    chain: base,
+    transport: webSocket(config.wsUrl, {
+      keepAlive: true,
+      reconnect: true,
+      retryCount: 5,
+    }),
+    batch: { multicall: true },
+  });
+}
+
+export type BotWsClient = ReturnType<typeof createWsClientFor>;
+
 export interface WalletContext {
   wallet: WalletClient;
   account: ReturnType<typeof privateKeyToAccount>;

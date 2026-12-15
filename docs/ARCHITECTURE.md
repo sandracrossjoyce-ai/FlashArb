@@ -10,33 +10,38 @@
 ## Components
 
 ```
-shared/                  contracts/src/                bot/src/                     web/src/
-├─ types.ts              ├─ FlashArbExecutor.sol      ├─ config.ts                 ├─ app/page.tsx
-├─ addresses.ts          ├─ interfaces/               ├─ engine.ts                 ├─ components/
-├─ abis.ts               │  ├─ IAaveV3Pool.sol        ├─ chain/client.ts          │  ├─ pnl-chart.tsx
-├─ constants.ts          │  ├─ IMorpho.sol            ├─ chain/discovery.ts       │  ├─ status-panel.tsx
-└─ format.ts             │  ├─ IUniswapV3SwapRouter02 │  ├─ core/amm.ts             │  ├─ tables
-                         │  ├─ IUniswapV2Router02    │  ├─ core/v3.ts              │  └─ wallet-bar.tsx
-                         │  └─ IAerodromeRouter      │  ├─ core/detector.ts       └─ lib/
-                         ├─ test/                    │  ├─ core/planner.ts           ├─ api.ts
-                         └─ script/                  │  └─ core/types.ts             ├─ use-dashboard.ts
-                                                     ├─ ai/{features,persistence}.ts   └─ wagmi.ts
-                                                     ├─ ai/{model,scorer,dataset}.ts
-                                                     ├─ execution/executor.ts
-                                                     ├─ state/{store,risk}.ts
-                                                     ├─ api/server.ts
-                                                     └─ ops/telegram.ts
+shared/                  contracts/src/                  bot/src/                      web/src/
+├─ types.ts              ├─ FlashArbExecutor.sol        ├─ config.ts                  ├─ app/page.tsx
+├─ addresses.ts          ├─ interfaces/                 ├─ engine.ts                  ├─ components/
+├─ abis.ts               │  ├─ IAaveV3Pool.sol          ├─ chain/client.ts            │  ├─ pnl-chart.tsx
+├─ constants.ts          │  ├─ IMorpho.sol              ├─ chain/blocks.ts            │  ├─ status-panel.tsx
+└─ format.ts             │  ├─ IBalancerVault.sol       ├─ chain/discovery.ts         │  ├─ tables
+                         │  ├─ IUniswapV3SwapRouter02   ├─ chain/ticks.ts             │  └─ wallet-bar.tsx
+                         │  ├─ IUniswapV2Router02      ├─ core/amm.ts                └─ lib/
+                         │  └─ IAerodromeRouter        ├─ core/v3.ts                     ├─ api.ts
+                         ├─ test/                      ├─ core/v3math.ts                 ├─ use-dashboard.ts
+                         └─ script/                    ├─ core/detector.ts               └─ wagmi.ts
+                                                       ├─ core/planner.ts
+                                                       └─ core/types.ts
+                                                       ├─ ai/{features,persistence}.ts
+                                                       ├─ ai/{model,scorer,dataset}.ts
+                                                       ├─ execution/executor.ts
+                                                       ├─ state/{store,risk}.ts
+                                                       ├─ api/server.ts
+                                                       └─ ops/telegram.ts
 ```
 
 ## Execution flow (live)
 
 ```
 ArbEngine.scan()
-  ├─ getBlockNumber()
-  ├─ refreshPools()            multicall slot0 + liquidity for known pools
-  ├─ getWethPriceUsd()         QuoterV2 WETH→USDC reference, cached 30 s
-  ├─ detectOpportunities()     V3 quote ladder + refinement
-  │    └─ returns Opportunity[] with both legs and expected profit
+  ├─ BlockSource              WebSocket subscription, polling fallback
+  ├─ refreshPools()           multicall slot0 + liquidity for known pools
+  ├─ refreshTicks()           ±2 bitmap words around each pool's tick, refresh 30 s
+  ├─ getTokenPriceUsd()       per-pair reference quote, cached 30 s
+  ├─ for each configured pair
+  │    └─ detectOpportunities()  local V3 quote ladder + QuoterV2 fallback
+  │         └─ returns Opportunity[] with both legs and expected profit
   ├─ AI feature snapshot        pre-decision only; append JSONL when enabled
   ├─ AI persistence resolver    re-quote last scan's sample at the same size
   ├─ AI scorer                  shadow: log only; enforce: reject/rank candidates
@@ -61,15 +66,16 @@ Everything before `writeContract` is identical in `paper` mode. The only differe
 1. `onlyKeeper` and `nonReentrant`.
 2. Reject paused, expired, empty, zero-profit, unknown provider, unknown swap kind, unlisted router, zero `minAmountOut`, or Aerodrome swaps without a factory.
 3. Snapshot `_assetBalanceBefore` and set `_active`.
-4. Call Aave `flashLoanSimple` or Morpho `flashLoan` with `abi.encode(params)`.
+4. Call Aave `flashLoanSimple`, Morpho `flashLoan`, or Balancer `flashLoan` with `abi.encode(params)`.
 5. Provider transfers the loan and calls back:
    - Aave: `executeOperation` checks `msg.sender == aavePool`, `initiator == address(this)`, `_active`, asset/amount match.
    - Morpho: `onMorphoFlashLoan` checks `msg.sender == morpho`, `_active`, amount match.
+   - Balancer: `receiveFlashLoan` checks `msg.sender == balancerVault`, `_active`, one token/amount/fee, asset/amount match.
 6. Run swaps in order:
    - `amountIn == 0` means "use the full current balance of `tokenIn`".
    - Approve exact amount, swap, measure the real balance delta, check `received >= minAmountOut`, then reset the approval to zero.
-7. `_settle` requires `balance >= balanceBefore + owed + minProfit` and approves the provider for exactly `owed`.
-8. Provider pulls repayment; `_sweepProfit` sends everything above `balanceBefore` to `profitRecipient`.
+7. `_settle` requires `balance >= balanceBefore + owed + minProfit`, then pushes `owed` via `safeTransfer` for Balancer V2 or approves `owed` for Aave V3 / Morpho.
+8. Aave and Morpho pull repayment via `transferFrom` while Balancer verifies its post-loan balance delta; `_sweepProfit` then sends everything above `balanceBefore` to `profitRecipient`.
 
 ### Invariants
 
@@ -89,9 +95,9 @@ Everything before `writeContract` is identical in `paper` mode. The only differe
 
 ## Detection
 
-`detectOpportunities` is deliberately simple and auditable:
+For each configured pair (`PAIRS`), `detectOpportunities`:
 
-1. Keep pools for the configured pair with non-zero liquidity; take the four deepest.
+1. Keep active pools for that pair: up to the four deepest Uniswap V3 pools by liquidity plus all active Sushi V2 and Aerodrome V2 pools (non-zero reserves).
 2. Build a USD loan ladder capped by `MAX_LOAN_USD`.
 3. For each ordered pool pair (buy pool ≠ sell pool), quote the full ladder in parallel.
 4. Pick the best size by net USD profit (after flash fee).
@@ -99,11 +105,17 @@ Everything before `writeContract` is identical in `paper` mode. The only differe
 6. Reject plans where `netProfitUsd <= MIN_PROFIT_USD + GAS_COST_USD`.
 7. Keep a bounded candidate set per scan (detector default two; bot default ten for AI scoring).
 
-`quoteV3` uses `QuoterV2.quoteExactInputSingle` via `simulateContract`, batched by viem. This returns exact amounts for the pool state at a block, including fee and tick-crossing effects.
+The engine scans every configured pair, then executes only the best candidate across all of them.
 
-### Why not local V3 math yet
+`makeQuotePool` first tries local math (`quotePoolLocal`: tick-window math for Uniswap V3, exact constant-product math for Sushi V2 and Aerodrome volatile) and falls back to `QuoterV2.quoteExactInputSingle` (V3) or `pool.getAmountOut` (Aerodrome stable) when needed.
 
-QuoterV2 is exact and trivial to verify. Local tick math is faster but needs tick bitmap traversal, liquidity-net calculations, and careful handling of initialized ticks. That is the first performance upgrade, not the first correctness milestone.
+### Local V3 quoting
+
+`chain/ticks.ts` loads ±2 bitmap words around each pool's current tick (five words total), reads `liquidityNet` for every initialized tick, and refreshes every 30 s or when the price approaches the window edge. Bitmap positions use compressed ticks (`tick / tickSpacing`), which matters for 1% pools with spacing 200. Loads are capped at 2,048 initialized ticks and run two pools at a time to stay within public-RPC limits. A failed refresh keeps the previous window.
+
+`core/v3math.ts` is a direct port of v3-core `TickMath`, `SqrtPriceMath`, and the exact-input `SwapMath` path. It steps one bitmap word at a time, matching the pool's per-step rounding, rather than jumping straight to the next initialized tick. The quote returns `null` when state is incomplete, the swap leaves the loaded window, or liquidity is exhausted; the caller then uses QuoterV2.
+
+`npm run verify:quotes` compares local and canonical quotes at the same block across all registered pools and sizes. The expected result is zero mismatches for in-window quotes; quotes that leave the window are reported as skipped.
 
 ## Planning
 
@@ -122,10 +134,10 @@ The planner uses the quoted amounts from detection, not a fresh quote. The simul
 The AI path is deliberately outside the trusted execution core:
 
 1. `buildAiFeatures` captures only information known before execution: quote amounts, pool state, loan/gas economics, rolling prior route statistics, and time features. Bigints are serialized as strings.
-2. `AiDataset` appends mode-scoped JSONL to `runtime/ai/`. Demo data is excluded.
+2. `AiDataset` appends mode-scoped JSONL to `runtime/ai/`. Every row comes from a real chain scan in paper or live mode.
 3. `PersistenceTracker` samples candidates and re-quotes the same route and loan size on the next scan. The resulting `persisted` label is the first training target; unresolved quotes are not treated as failures.
-4. `ai/train_scorer.py` trains logistic regression offline with chronological splits and exports preprocessing statistics plus coefficients to JSON.
-5. `AiScorer` evaluates that JSON with pure TypeScript. `shadow` logs scores without changing selection. `enforce` may reject the highest-quoted candidate and fall through to another acceptable candidate.
+4. `ai/train_scorer.py` trains offline with chronological splits. It exports either L2 logistic regression (schema v1) or a flattened gradient-boosted tree ensemble (schema v2), with preprocessing statistics and optional Platt calibration.
+5. `AiScorer` evaluates either schema with pure TypeScript. The loader rejects malformed trees, cycles, and out-of-range feature indexes before inference. `shadow` logs scores without changing selection. `enforce` may reject the highest-quoted candidate and fall through to another acceptable candidate.
 
 The scorer cannot alter loan size, slippage, routers, providers, or profit thresholds. The planner, risk manager, and executor contract remain deterministic gates. Model inference has no RPC, LLM, or Python dependency.
 
@@ -143,11 +155,12 @@ Training and rollout details are in [../ai/README.md](../ai/README.md).
 
 ## State
 
-`Store` is an in-memory ring buffer (100 opportunities, 250 trades) with a debounced JSON snapshot at `runtime/store-<mode>.json`. Demo, paper, and live history never mix. It is intentionally not a database:
+`Store` keeps an in-memory ring buffer (100 opportunities, 250 trades) for the dashboard. Paper and live history never mix: every row and every Redis key is mode-scoped.
 
-- Dashboard reads are served from memory.
-- A restart loses recent history but preserves totals and the last snapshot.
-- The interface (`addOpportunity`, `updateOpportunity`, `recordTrade`, `snapshot`) is small enough to replace with Postgres/Redis.
+- **Default:** debounced JSON snapshot at `runtime/store-<mode>.json`. A restart reloads the snapshot.
+- **`DATABASE_URL`:** Postgres becomes authoritative. `fla_opportunities` and `fla_trades` store the JSON payload plus indexed `(mode, created_at)` columns; `fla_store_meta` keeps monotonic totals. Writes are queued and drained off the request path; `flush()`/`close()` awaits the queue on shutdown. Schema creation is automatic.
+- **`REDIS_URL`:** adds `fla:dashboard:<mode>` (5 min TTL, refreshed after every scan) and `fla:scan-lock:<mode>` (120 s TTL, random token, Lua compare-and-delete). Only the lock-holding instance publishes the snapshot; passive instances read it so any replica can serve the dashboard. The lock fails closed when Redis is configured but unavailable.
+- With Postgres configured, the JSON mirror is intentionally not written, so a later JSON-mode run cannot mistake stale data for current history.
 
 ## Dashboard
 
@@ -160,15 +173,15 @@ Next.js App Router, one client page, server-side proxy:
 
 ## Upgrade path
 
-| Upgrade | Why | Scope |
-| --- | --- | --- |
-| Local V3 tick math | Remove per-quote RPC latency | `bot/src/core/v3.ts` |
-| Balancer flash loans | Fee-free multi-asset loans | New provider branch + interface |
-| Private submission | Avoid public mempool MEV | Base sequencer / Flashbots-style relay |
-| Postgres + Redis | Durable history, multi-instance bot | `Store` implementation |
-| Rust hot path | Microsecond detection | gRPC/Redis boundary, same planner |
-| WebSocket block subscription | React to new blocks, not timers | `chain/client.ts`, `engine.ts` |
-| Multi-pair configuration | More opportunities | `POOL_TARGETS`, detection loop |
-| Price oracle hardening | Manipulation-resistant USD values | Chainlink feeds, TWAP |
-| Gradient-boosted scorer | Nonlinear route/regime interactions | Offline trainer + ONNX/tree evaluator, after logistic baseline wins |
-| Read-only ops copilot | Explain incidents and daily PnL | Separate LLM sidecar with read-only API tools |
+| Upgrade | Status | Why | Scope |
+| --- | --- | --- | --- |
+| Local V3 tick math | Implemented | Remove per-quote RPC latency | `bot/src/core/v3math.ts`, `chain/ticks.ts` |
+| WebSocket block subscription | Implemented | React to new blocks, not timers | `chain/client.ts`, `chain/blocks.ts`, `engine.ts` |
+| Multi-pair configuration | Implemented | More opportunities | `shared/src/addresses.ts`, `config.ts`, per-pair scan contexts |
+| Balancer flash loans | Implemented | Fee-free multi-asset loans | `IBalancerVault.sol`, executor callback |
+| Postgres + Redis | Implemented | Durable history, multi-instance bot | `state/store.ts`, `infra/docker-compose.yml` |
+| Gradient-boosted scorer | Implemented | Nonlinear route/regime interactions | `ai/train_scorer.py --algo gbdt`, schema v2 tree evaluator |
+| Price oracle hardening | Planned | Manipulation-resistant USD values | Chainlink feeds, TWAP |
+| Read-only ops copilot | Later | Explain incidents and daily PnL | Separate LLM sidecar with read-only API tools |
+| Private submission | Out of scope | Avoid public mempool MEV | Base sequencer / Flashbots-style relay |
+| Rust hot path | Out of scope | Microsecond detection | gRPC/Redis boundary, same planner |

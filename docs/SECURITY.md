@@ -11,16 +11,19 @@
 | RPC URL (with API key) | `.env` / host | Read access and tx relay; usually rate-limit abuse |
 | Telegram bot token | `.env` | Spam messages, not fund loss |
 | `ADMIN_TOKEN` | `.env` | Pause/resume only, if API is reachable |
+| `DATABASE_URL` | `.env` / host | Trade history disclosure or tampering; no fund access |
+| `REDIS_URL` | `.env` / host | Dashboard cache poisoning or scan-lock disruption; no fund access |
 
 The keeper is the hot key. Fund it with gas only. Never reuse the owner key as the keeper key.
 
 ## Contract invariants
 
-1. **Repayment or revert.** `_settle` requires `balance >= balanceBefore + amount + premium + minProfit`. The provider's `transferFrom` happens after this check. Any failure reverts the whole flash loan.
-2. **No residual allowances.** Every swap uses `forceApprove(exact)`, then `forceApprove(0)`. Repayment approval is exact.
+1. **Repayment or revert.** `_settle` requires `balance >= balanceBefore + amount + premium + minProfit`, then pushes repayment via `safeTransfer` for Balancer V2 or approves exact `owed` for Aave V3 / Morpho to pull via `transferFrom`. Any failure reverts the whole flash loan.
+2. **No residual allowances.** Every swap uses `forceApprove(exact)`, then `forceApprove(0)`. Pull-based repayments approve exact `owed`; Balancer uses direct `safeTransfer` with zero allowance.
 3. **Callback authentication.**
    - Aave: `msg.sender == aavePool`, `initiator == address(this)`, `_active`, asset/amount match.
    - Morpho: `msg.sender == morpho`, `_active`, amount match.
+   - Balancer: `msg.sender == balancerVault`, `_active`, one token/amount/fee, asset/amount match.
 4. **No arbitrary calldata.** Swap targets are typed router interfaces; routers must be allowlisted by the owner.
 5. **Slippage floor.** `minAmountOut == 0` is rejected for every swap, and the executor independently verifies the actual balance delta.
 6. **Profit isolation.** `_sweepProfit` sends only the delta above the pre-loan balance. Accidental transfers stay sweepable by the owner.
@@ -66,7 +69,7 @@ Snapshot from 2026-12-12 (`npm audit`): **0 critical**, 15 high, 15 moderate, 1 
 - The high/moderate findings are transitive dependencies of the **optional dashboard wallet stack** (RainbowKit, WalletConnect/Reown, MetaMask SDK, `ws`, `zod`). npm reports no patched version for most of them. They are not imported by the bot's execution path. The bot connects to a trusted RPC over HTTP; `ws` is only used if you set `WS_URL`.
 - `postcss` has a high advisory whose only offered fix is a **Next.js 16 major upgrade**. This project builds its own trusted CSS, so the practical exposure is limited to build-time processing of untrusted CSS, which does not happen here. Upgrade when you can re-test the dashboard.
 - Vitest was upgraded to v5 to clear a critical dev-only prototype-pollution/RCE advisory in `tinypool`.
-- The bot's runtime dependencies are `viem`, `fastify`, `pino`, and `dotenv`. An audit scoped to the bot workspace reports only the hoisted `postcss` build-time finding.
+- The bot's runtime dependencies are `viem`, `fastify`, `pino`, `pg`, `redis`, and `dotenv`. An audit scoped to the bot workspace reports only the hoisted `postcss` build-time finding.
 
 Do not run `npm audit fix --force` blindly; it performs semver-major upgrades. If you do not need wallet connection, remove RainbowKit and the wallet UI, which eliminates most of the advisory surface.
 
@@ -75,13 +78,15 @@ Do not run `npm audit fix --force` blindly; it performs semver-major upgrades. I
 - [ ] `npm run contracts:test` passes.
 - [ ] `forge build` has no errors (warnings reviewed).
 - [ ] Every address in `shared/src/addresses.ts` verified against official docs and `npm run verify:addresses`.
-- [ ] Aave pool address matches the Aave V3 Base deployment; Morpho address matches Morpho Blue Base.
+- [ ] Aave pool address matches the Aave V3 Base deployment; Morpho address matches Morpho Blue Base; Balancer Vault matches the Balancer V2 Base deployment.
 - [ ] Routers are the canonical Uniswap V3 SwapRouter02, Sushi V2 router, and Aerodrome router.
 - [ ] Owner is a multisig or hardware wallet, not a hot key.
 - [ ] Keeper is a fresh key with limited ETH.
 - [ ] `profitRecipient` is the intended treasury.
 - [ ] `MIN_PROFIT_USD`, `MAX_LOAN_USD`, `SLIPPAGE_BPS`, `DAILY_LOSS_LIMIT_USD` reviewed.
 - [ ] `CONFIRM_LIVE` is `NO` until the paper run is clean.
+- [ ] Postgres and Redis are bound to a private network, not the public internet, and their passwords are rotated from the compose defaults.
+- [ ] Every additional live bot instance shares the same `REDIS_URL`; the scan lock is the duplicate-trade guard.
 - [ ] A test transaction on a fork (`anvil --fork-url`) has been simulated end to end.
 
 ## Recommended hardening
@@ -90,7 +95,7 @@ Do not run `npm audit fix --force` blindly; it performs semver-major upgrades. I
 2. **Pause guardian.** A separate address that can only pause, not unpause, reduces response time.
 3. **Per-asset and per-router caps.** Add `maxLoanPerAsset` and a global daily notional cap inside the contract if you scale beyond one pair.
 4. **Invariant/fuzz tests.** Add Foundry invariant tests for "balance never below pre-loan balance" and "no allowance survives".
-5. **Fork tests.** Pin a Base block and test real Aave/Morpho/Uniswap addresses with `vm.createSelectFork`.
+5. **Fork tests.** Pin a Base block and test real Aave/Morpho/Balancer/Uniswap addresses with `vm.createSelectFork`.
 6. **Private submission.** On Base, use the sequencer RPC directly. If you add an L1 relay, keep the executor's `minProfit` gate regardless.
 7. **Monitoring.** Alert on pause, repeated reverts, RPC errors, and keeper balance below a threshold.
 8. **Audit.** Get an independent review before meaningful size. No amount of tests replaces one.

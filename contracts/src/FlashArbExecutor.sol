@@ -8,6 +8,7 @@ import { ReentrancyGuard } from "@openzeppelin/contracts/utils/ReentrancyGuard.s
 
 import { IAaveV3Pool } from "./interfaces/IAaveV3Pool.sol";
 import { IMorpho } from "./interfaces/IMorpho.sol";
+import { IBalancerVault } from "./interfaces/IBalancerVault.sol";
 import { IUniswapV3SwapRouter02 } from "./interfaces/IUniswapV3SwapRouter02.sol";
 import { IUniswapV2Router02 } from "./interfaces/IUniswapV2Router02.sol";
 import { IAerodromeRouter } from "./interfaces/IAerodromeRouter.sol";
@@ -30,6 +31,7 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
 
     uint8 public constant PROVIDER_AAVE = 0;
     uint8 public constant PROVIDER_MORPHO = 1;
+    uint8 public constant PROVIDER_BALANCER = 2;
 
     uint8 public constant SWAP_UNISWAP_V3 = 0;
     uint8 public constant SWAP_UNISWAP_V2 = 1;
@@ -37,6 +39,7 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
 
     address public immutable aavePool;
     address public immutable morpho;
+    address public immutable balancerVault;
 
     address public keeper;
     address public profitRecipient;
@@ -92,10 +95,13 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
     error InsufficientOutput(uint256 received, uint256 minimum);
     error ZeroAddress();
 
-    constructor(address _aavePool, address _morpho) Ownable(msg.sender) {
-        if (_aavePool == address(0) || _morpho == address(0)) revert ZeroAddress();
+    constructor(address _aavePool, address _morpho, address _balancerVault) Ownable(msg.sender) {
+        if (_aavePool == address(0) || _morpho == address(0) || _balancerVault == address(0)) {
+            revert ZeroAddress();
+        }
         aavePool = _aavePool;
         morpho = _morpho;
+        balancerVault = _balancerVault;
         keeper = msg.sender;
         profitRecipient = msg.sender;
     }
@@ -114,7 +120,7 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
         if (block.timestamp > params.deadline) revert Expired();
         if (params.amount == 0 || params.swaps.length == 0) revert EmptyPlan();
         if (params.minProfit == 0) revert ZeroMinProfit();
-        if (params.provider > PROVIDER_MORPHO) revert InvalidProvider();
+        if (params.provider > PROVIDER_BALANCER) revert InvalidProvider();
         _validateSwaps(params.swaps);
 
         _assetBalanceBefore = IERC20(params.asset).balanceOf(address(this));
@@ -123,8 +129,15 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
         if (params.provider == PROVIDER_AAVE) {
             IAaveV3Pool(aavePool)
                 .flashLoanSimple(address(this), params.asset, params.amount, abi.encode(params), 0);
-        } else {
+        } else if (params.provider == PROVIDER_MORPHO) {
             IMorpho(morpho).flashLoan(params.asset, params.amount, abi.encode(params));
+        } else {
+            address[] memory assets = new address[](1);
+            assets[0] = params.asset;
+            uint256[] memory amounts = new uint256[](1);
+            amounts[0] = params.amount;
+            IBalancerVault(balancerVault)
+                .flashLoan(address(this), assets, amounts, abi.encode(params));
         }
 
         _active = false;
@@ -161,6 +174,26 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
 
         _runSwaps(arb);
         _settle(arb.asset, assets, arb.minProfit, PROVIDER_MORPHO);
+    }
+
+    /// @notice Balancer V2 Vault callback.
+    function receiveFlashLoan(
+        address[] calldata tokens,
+        uint256[] calldata amounts,
+        uint256[] calldata feeAmounts,
+        bytes calldata userData
+    ) external {
+        if (msg.sender != balancerVault) revert NotFlashProvider();
+        if (!_active) revert Inactive();
+        if (tokens.length != 1 || amounts.length != 1 || feeAmounts.length != 1) {
+            revert InvalidCallback();
+        }
+
+        ArbParams memory arb = abi.decode(userData, (ArbParams));
+        if (tokens[0] != arb.asset || amounts[0] != arb.amount) revert InvalidCallback();
+
+        _runSwaps(arb);
+        _settle(arb.asset, amounts[0] + feeAmounts[0], arb.minProfit, PROVIDER_BALANCER);
     }
 
     function _validateSwaps(SwapCall[] calldata swaps) private view {
@@ -232,8 +265,16 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
         uint256 required = _assetBalanceBefore + owed + minProfit;
         if (balance < required) revert NotProfitable(balance, required);
 
-        // Aave and Morpho pull repayment with transferFrom after the callback.
-        IERC20(asset).forceApprove(provider == PROVIDER_AAVE ? aavePool : morpho, owed);
+        // Balancer V2 verifies its post-loan balance delta rather than calling
+        // transferFrom, so repayment must be pushed back inside the callback.
+        // Aave V3 and Morpho pull repayment with transferFrom after the
+        // callback.
+        if (provider == PROVIDER_BALANCER) {
+            IERC20(asset).safeTransfer(balancerVault, owed);
+        } else {
+            address spender = provider == PROVIDER_AAVE ? aavePool : morpho;
+            IERC20(asset).forceApprove(spender, owed);
+        }
 
         emit ArbExecuted(asset, owed, balance - _assetBalanceBefore - owed, provider);
     }
