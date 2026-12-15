@@ -160,9 +160,11 @@ export interface PairSpreadSnapshot {
   referencePriceUsd: number;
   poolCount: number;
   bestRoute?: string;
+  bestProvider?: ProviderName;
   bestSpreadBps: number | null;
   bestNetProfitUsd: number | null;
   bestLoanUsd: number | null;
+  flashLiquidityUsd?: Record<ProviderName, number>;
   updatedAt: number;
 }
 

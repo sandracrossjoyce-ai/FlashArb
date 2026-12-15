@@ -22,6 +22,13 @@ function formatSpotPrice(price: number): string {
   })}`;
 }
 
+function formatCompactUsd(amount: number): string {
+  if (!Number.isFinite(amount) || amount <= 0) return '$0';
+  if (amount >= 1_000_000) return `$${(amount / 1_000_000).toFixed(1)}M`;
+  if (amount >= 1_000) return `$${(amount / 1_000).toFixed(1)}k`;
+  return `$${amount.toFixed(0)}`;
+}
+
 function kindLabel(kind: PoolMarketSnapshot['kind']): string {
   if (kind === 'univ3') return 'UniV3';
   if (kind === 'univ2') return 'SushiV2';
@@ -51,7 +58,7 @@ export function MarketPanel({
               <tr>
                 <th>Pair</th>
                 <th className="num">Spot</th>
-                <th className="num">Pools</th>
+                <th>Flash Liquidity (Bal / Mor / Aave)</th>
                 <th>Best Route</th>
                 <th className="num">Best Spread</th>
                 <th className="num">Best Est. Net</th>
@@ -70,9 +77,29 @@ export function MarketPanel({
                   <tr key={market.pair}>
                     <td>
                       <strong>{market.pair}</strong>
+                      <div className="muted small">{market.poolCount} pools</div>
                     </td>
                     <td className="num mono">{formatSpotPrice(market.referencePriceUsd)}</td>
-                    <td className="num">{market.poolCount}</td>
+                    <td className="mono small">
+                      {market.flashLiquidityUsd ? (
+                        <div>
+                          <span>
+                            {formatCompactUsd(market.flashLiquidityUsd.balancer)} /{' '}
+                            {formatCompactUsd(market.flashLiquidityUsd.morpho)} /{' '}
+                            {formatCompactUsd(market.flashLiquidityUsd.aave)}
+                          </span>
+                          {market.bestProvider ? (
+                            <div>
+                              <span className={`pill provider-${market.bestProvider}`}>
+                                Auto: {PROVIDER_LABELS[market.bestProvider]}
+                              </span>
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
                     <td>
                       <div className="route">{market.bestRoute ?? '—'}</div>
                       {market.bestLoanUsd !== null ? (

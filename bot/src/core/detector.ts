@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { PROVIDER_FEE_BPS, type Opportunity, type ProviderName, type TokenInfo } from '@fla/shared';
+import { selectFlashProvider, type ProviderLiquidity } from '../chain/liquidity';
 import { BPS, ceilDiv } from './amm';
 import type { PairConfig, PoolState, QuoteEvaluation, QuoteV3Fn } from './types';
 import { candidateLoanSizes, isPoolActive } from './v3';
@@ -9,6 +10,7 @@ export interface BestSpreadObservation {
   sellPoolId: string;
   buyVenue: string;
   sellVenue: string;
+  provider: ProviderName;
   spreadBps: number;
   grossProfitUsd: number;
   flashFeeUsd: number;
@@ -26,6 +28,8 @@ export interface DetectInput {
   minProfitUsd: number;
   gasCostUsd: number;
   preferredProvider: ProviderName;
+  /** Optional on-chain available liquidity per flash-loan provider for `base`. */
+  providerLiquidity?: ProviderLiquidity;
   blockNumber: bigint;
   /** Number of candidates returned for AI scoring; execution still picks one. */
   maxCandidates?: number;
@@ -35,7 +39,11 @@ export interface DetectInput {
   debug?: (message: string, meta?: Record<string, unknown>) => void;
 }
 
-interface Candidate extends QuoteEvaluation {
+interface SizedEvaluation extends QuoteEvaluation {
+  provider: ProviderName;
+}
+
+interface Candidate extends SizedEvaluation {
   buyPool: PoolState;
   sellPool: PoolState;
 }
@@ -63,8 +71,15 @@ async function evaluateDirection(
   buyPool: PoolState,
   sellPool: PoolState,
   amountIn: bigint,
-): Promise<QuoteEvaluation | null> {
+): Promise<SizedEvaluation | null> {
   if (amountIn <= 0n) return null;
+
+  const provider = selectFlashProvider(
+    amountIn,
+    input.preferredProvider,
+    input.providerLiquidity,
+  );
+  if (!provider) return null;
 
   try {
     const amountOutFirst = await quoteFn(
@@ -86,7 +101,7 @@ async function evaluateDirection(
     if (amountOutFinal <= 0n) return null;
 
     const flashFee = ceilDiv(
-      amountIn * BigInt(PROVIDER_FEE_BPS[input.preferredProvider]),
+      amountIn * BigInt(PROVIDER_FEE_BPS[provider]),
       BPS,
     );
     const owed = amountIn + flashFee;
@@ -95,6 +110,7 @@ async function evaluateDirection(
       (Number(netProfit) / 10 ** input.base.decimals) * input.basePriceUsd;
 
     return {
+      provider,
       amountIn,
       amountOutFirst,
       amountOutFinal,
@@ -120,7 +136,7 @@ function toOpportunity(input: DetectInput, candidate: Candidate): Opportunity {
     direction: `${candidate.buyPool.label} → ${candidate.sellPool.label}`,
     buyVenue: candidate.buyPool.label,
     sellVenue: candidate.sellPool.label,
-    provider: input.preferredProvider,
+    provider: candidate.provider,
     loanToken: input.base.symbol,
     loanAmount: candidate.amountIn.toString(),
     loanAmountUsd:
@@ -215,7 +231,7 @@ export async function detectOpportunities(input: DetectInput): Promise<Opportuni
       const evaluations = await Promise.all(
         sizes.map((size) => evaluateDirection(input, quoteFn, buyPool, sellPool, size)),
       );
-      let best: QuoteEvaluation | null = null;
+      let best: SizedEvaluation | null = null;
       for (const evaluation of evaluations) {
         if (evaluation && (!best || evaluation.netProfitUsd > best.netProfitUsd)) {
           best = evaluation;
@@ -265,12 +281,13 @@ export async function detectOpportunities(input: DetectInput): Promise<Opportuni
     const loanAmountUsd =
       (Number(observed.amountIn) / 10 ** input.base.decimals) * input.basePriceUsd;
     const flashFeeUsd =
-      (loanAmountUsd * PROVIDER_FEE_BPS[input.preferredProvider]) / 10_000;
+      (loanAmountUsd * PROVIDER_FEE_BPS[observed.provider]) / 10_000;
     return {
       buyPoolId: observed.buyPool.id,
       sellPoolId: observed.sellPool.id,
       buyVenue: observed.buyPool.label,
       sellVenue: observed.sellPool.label,
+      provider: observed.provider,
       spreadBps: observed.spreadBps,
       grossProfitUsd: observed.netProfitUsd + flashFeeUsd,
       flashFeeUsd,

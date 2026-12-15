@@ -36,6 +36,7 @@ import {
   type BotPublicClient,
 } from './chain/client';
 import { discoverPools, refreshPools } from './chain/discovery';
+import { FlashLiquidityTracker, selectFlashProvider } from './chain/liquidity';
 import { refreshTicks } from './chain/ticks';
 import { ApiServer } from './api/server';
 import type { BotConfig } from './config';
@@ -94,6 +95,7 @@ export class ArbEngine {
   private readonly aiScorer: AiScorer;
   private readonly aiDataset?: AiDataset;
   private readonly persistence = new PersistenceTracker();
+  private readonly flashLiquidity = new FlashLiquidityTracker();
   private latestMarkets: PairSpreadSnapshot[] = [];
   private latestPools: PoolMarketSnapshot[] = [];
   private latestTopRoutes: RouteBreakdownSnapshot[] = [];
@@ -309,10 +311,26 @@ export class ArbEngine {
     const minProfitRaw = leg2Out > 0n ? minOutFinal - loanRaw - flashFeeRaw - gasBufferRaw : 0n;
     const minProfitUsd = (Number(minProfitRaw) / baseScale) * basePriceUsd;
 
-    const note =
-      leg1Out <= 0n || leg2Out <= 0n
-        ? 'Swap exceeds the pool’s local liquidity/tick window at this loan size (try a smaller amount).'
-        : undefined;
+    const liquidityMap = this.flashLiquidity.get(base.address);
+    const availableOnSelected = liquidityMap?.[request.provider];
+    const suggestedProvider = liquidityMap
+      ? selectFlashProvider(loanRaw, request.provider, liquidityMap)
+      : request.provider;
+
+    let note: string | undefined;
+    if (leg1Out <= 0n || leg2Out <= 0n) {
+      note =
+        'Swap exceeds the pool’s local liquidity/tick window at this loan size (try a smaller amount).';
+    } else if (availableOnSelected !== undefined && availableOnSelected < loanRaw) {
+      const availableUsd =
+        (Number(availableOnSelected) / baseScale) * basePriceUsd;
+      note = suggestedProvider
+        ? `${PROVIDER_LABELS[request.provider]} only holds ${formatUsd(availableUsd)} of ${base.symbol}; auto-router would use ${PROVIDER_LABELS[suggestedProvider]} instead.`
+        : `No flash-loan provider currently holds ${formatUsd(request.loanAmountUsd)} of ${base.symbol} on Base (max available on ${PROVIDER_LABELS[request.provider]}: ${formatUsd(availableUsd)}).`;
+    }
+
+    const hasLiquidity =
+      availableOnSelected === undefined || availableOnSelected >= loanRaw;
 
     return {
       pair: pair.label,
@@ -339,7 +357,7 @@ export class ArbEngine {
       netProfitUsd,
       minProfitUsd,
       slippageBps,
-      executable: leg2Out > 0n && netProfitUsd > 0 && minProfitRaw > 0n,
+      executable: leg2Out > 0n && hasLiquidity && netProfitUsd > 0 && minProfitRaw > 0n,
       ...(this.lastBlock !== undefined ? { blockNumber: this.lastBlock.toString() } : {}),
       ...(note ? { note } : {}),
     };
@@ -497,6 +515,12 @@ export class ArbEngine {
         throw new Error('No configured pair has two quotable pools and a USD price');
       }
 
+      await this.flashLiquidity.refresh(
+        publicClient,
+        contexts.map((context) => context.base),
+        block,
+      );
+
       const ethPriceUsd = await this.resolveEthPrice(publicClient, contexts, block);
       const reference =
         contexts.find((context) => context.base.symbol === 'WETH')?.basePriceUsd ??
@@ -521,6 +545,7 @@ export class ArbEngine {
       for (const context of contexts) {
         let bestSpread: BestSpreadObservation | undefined;
         let pairRoutes: BestSpreadObservation[] = [];
+        const providerLiquidity = this.flashLiquidity.get(context.base.address);
         const found = await detectOpportunities({
           pair: context.pair,
           base: context.base,
@@ -531,6 +556,7 @@ export class ArbEngine {
           minProfitUsd: this.config.strategy.minProfitUsd,
           gasCostUsd: this.config.strategy.gasCostUsd,
           preferredProvider: this.config.strategy.preferredProvider,
+          ...(providerLiquidity ? { providerLiquidity } : {}),
           blockNumber: block,
           maxCandidates: this.config.ai.maxCandidates,
           quoteFn,
@@ -554,7 +580,7 @@ export class ArbEngine {
             sellPoolId: route.sellPoolId,
             buyVenue: route.buyVenue,
             sellVenue: route.sellVenue,
-            provider: this.config.strategy.preferredProvider,
+            provider: route.provider,
             loanAmountUsd: route.loanAmountUsd,
             spreadBps: route.spreadBps,
             grossProfitUsd: route.grossProfitUsd,
@@ -565,17 +591,29 @@ export class ArbEngine {
         }
 
         const now = Date.now();
+        const baseScale = 10 ** context.base.decimals;
+        const flashLiquidityUsd = providerLiquidity
+          ? {
+              balancer: (Number(providerLiquidity.balancer) / baseScale) * context.basePriceUsd,
+              morpho: (Number(providerLiquidity.morpho) / baseScale) * context.basePriceUsd,
+              aave: (Number(providerLiquidity.aave) / baseScale) * context.basePriceUsd,
+            }
+          : undefined;
         markets.push({
           pair: context.pair.label,
           baseSymbol: context.base.symbol,
           referencePriceUsd: context.basePriceUsd,
           poolCount: context.pools.length,
           ...(bestSpread
-            ? { bestRoute: `${bestSpread.buyVenue} → ${bestSpread.sellVenue}` }
+            ? {
+                bestRoute: `${bestSpread.buyVenue} → ${bestSpread.sellVenue}`,
+                bestProvider: bestSpread.provider,
+              }
             : {}),
           bestSpreadBps: bestSpread ? bestSpread.spreadBps : null,
           bestNetProfitUsd: bestSpread ? bestSpread.netProfitUsd : null,
           bestLoanUsd: bestSpread ? bestSpread.loanAmountUsd : null,
+          ...(flashLiquidityUsd ? { flashLiquidityUsd } : {}),
           updatedAt: now,
         });
 
