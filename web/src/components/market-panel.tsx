@@ -32,8 +32,11 @@ function formatPercentFromBps(bps: number): string {
 
 function dexLabel(kind: PoolKind): string {
   if (kind === 'univ3') return 'Uniswap V3';
+  if (kind === 'slipstream') return 'Slipstream CL';
+  if (kind === 'pancakev3') return 'PancakeSwap V3';
+  if (kind === 'aerodrome') return 'Aerodrome V2';
   if (kind === 'univ2') return 'SushiSwap V2';
-  return 'Aerodrome';
+  return 'BaseSwap V2';
 }
 
 interface TopRoutesCardProps {
@@ -267,7 +270,7 @@ export function MarketsExplorer({
           <div className="filter-group">
             <span className="stat-label">Exchange</span>
             <div className="chip-row">
-              {(['ALL', 'univ3', 'univ2', 'aerodrome'] as const).map((kind) => (
+              {(['ALL', 'univ3', 'slipstream', 'pancakev3', 'aerodrome', 'univ2', 'baseswap'] as const).map((kind) => (
                 <button
                   key={kind}
                   type="button"

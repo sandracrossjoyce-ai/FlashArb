@@ -4,15 +4,21 @@ import {
   ZERO_ADDRESS,
   aerodromePoolAbi,
   parseUnits,
+  slipstreamQuoterAbi,
   uniswapV3QuoterV2Abi,
+  type PoolKind,
 } from '@fla/shared';
 import type { BotPublicClient } from '../chain/client';
 import { getAmountOutAerodromeVolatile, getAmountOutV2 } from './amm';
 import type { PoolState, QuoteV3Fn } from './types';
 import { quoteV3Local } from './v3math';
 
+export function isConcentratedPool(kind: PoolKind): boolean {
+  return kind === 'univ3' || kind === 'slipstream' || kind === 'pancakev3';
+}
+
 export function isPoolActive(pool: PoolState): boolean {
-  if (pool.kind === 'univ3') return (pool.liquidity ?? 0n) > 0n;
+  if (isConcentratedPool(pool.kind)) return (pool.liquidity ?? 0n) > 0n;
   return (pool.reserve0 ?? 0n) > 0n && (pool.reserve1 ?? 0n) > 0n;
 }
 
@@ -48,14 +54,15 @@ export function quotePoolLocal(
 ): bigint | null {
   if (amountIn <= 0n) return 0n;
 
-  if (pool.kind === 'univ3') {
+  if (isConcentratedPool(pool.kind)) {
     return quoteV3Local(pool, tokenIn, tokenOut, amountIn);
   }
 
-  if (pool.kind === 'univ2') {
+  if (pool.kind === 'univ2' || pool.kind === 'baseswap') {
     const reserves = reservesForDirection(pool, tokenIn, tokenOut);
     if (!reserves) return 0n;
-    const feeBps = BigInt(Math.round((pool.fee ?? 3_000) / 100));
+    const defaultFeePpm = pool.kind === 'baseswap' ? 2_500 : 3_000;
+    const feeBps = BigInt(Math.round((pool.fee ?? defaultFeePpm) / 100));
     return getAmountOutV2(amountIn, reserves[0], reserves[1], feeBps);
   }
 
@@ -95,8 +102,13 @@ export async function quoteV3(
 ): Promise<bigint> {
   if (amountIn <= 0n || pool.fee === undefined) return 0n;
 
+  const quoter =
+    pool.kind === 'pancakev3'
+      ? BASE_ADDRESSES.pancakeV3QuoterV2
+      : BASE_ADDRESSES.uniswapV3QuoterV2;
+
   const { result } = await client.simulateContract({
-    address: BASE_ADDRESSES.uniswapV3QuoterV2,
+    address: quoter,
     abi: uniswapV3QuoterV2Abi,
     functionName: 'quoteExactInputSingle',
     args: [
@@ -105,6 +117,35 @@ export async function quoteV3(
         tokenOut,
         amountIn,
         fee: pool.fee,
+        sqrtPriceLimitX96: 0n,
+      },
+    ],
+    blockNumber,
+  });
+
+  return result[0];
+}
+
+export async function quoteSlipstream(
+  client: BotPublicClient,
+  pool: PoolState,
+  tokenIn: Address,
+  tokenOut: Address,
+  amountIn: bigint,
+  blockNumber: bigint,
+): Promise<bigint> {
+  if (amountIn <= 0n || pool.tickSpacing === undefined) return 0n;
+
+  const { result } = await client.simulateContract({
+    address: BASE_ADDRESSES.slipstreamQuoter,
+    abi: slipstreamQuoterAbi,
+    functionName: 'quoteExactInputSingle',
+    args: [
+      {
+        tokenIn,
+        tokenOut,
+        amountIn,
+        tickSpacing: pool.tickSpacing,
         sqrtPriceLimitX96: 0n,
       },
     ],
@@ -134,7 +175,10 @@ export function makeQuoteV3(
     if (pool.kind === 'aerodrome') {
       return quoteAerodrome(client, pool, tokenIn, amountIn, blockNumber);
     }
-    if (pool.kind === 'univ3') {
+    if (pool.kind === 'slipstream') {
+      return quoteSlipstream(client, pool, tokenIn, tokenOut, amountIn, blockNumber);
+    }
+    if (pool.kind === 'univ3' || pool.kind === 'pancakev3') {
       return quoteV3(client, pool, tokenIn, tokenOut, amountIn, blockNumber);
     }
     return 0n;
@@ -185,7 +229,7 @@ export async function getTokenPriceUsd(
   const v3Candidates = pools
     .filter(
       (pool) =>
-        pool.kind === 'univ3' &&
+        isConcentratedPool(pool.kind) &&
         (pool.liquidity ?? 0n) > 0n &&
         poolHasTokens(pool, token, quoteToken),
     )
@@ -200,7 +244,10 @@ export async function getTokenPriceUsd(
     try {
       const local = quotePoolLocal(pool, token, quoteToken, probe);
       if (local !== null && local > 0n) return Number(local) / 10 ** quoteDecimals;
-      const out = await quoteV3(client, pool, token, quoteToken, probe, blockNumber);
+      const out =
+        pool.kind === 'slipstream'
+          ? await quoteSlipstream(client, pool, token, quoteToken, probe, blockNumber)
+          : await quoteV3(client, pool, token, quoteToken, probe, blockNumber);
       if (out > 0n) return Number(out) / 10 ** quoteDecimals;
     } catch {
       // Try the next pool.
@@ -209,7 +256,7 @@ export async function getTokenPriceUsd(
 
   const otherCandidates = pools.filter(
     (pool) =>
-      pool.kind !== 'univ3' &&
+      !isConcentratedPool(pool.kind) &&
       isPoolActive(pool) &&
       poolHasTokens(pool, token, quoteToken),
   );

@@ -22,6 +22,7 @@ export const SWAP_KIND = {
   uniswapV3: 0,
   uniswapV2: 1,
   aerodrome: 2,
+  slipstream: 3,
 } as const;
 
 export const OPPORTUNITY_STATUSES = [

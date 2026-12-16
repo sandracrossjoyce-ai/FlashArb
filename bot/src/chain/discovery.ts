@@ -4,6 +4,9 @@ import {
   ZERO_ADDRESS,
   aerodromeFactoryAbi,
   aerodromePoolAbi,
+  pancakeV3PoolAbi,
+  slipstreamFactoryAbi,
+  slipstreamPoolAbi,
   uniswapV2FactoryAbi,
   uniswapV2PairAbi,
   uniswapV3FactoryAbi,
@@ -13,7 +16,12 @@ import {
 } from '@fla/shared';
 import type { BotConfig } from '../config';
 import type { PoolState } from '../core/types';
+import { isPoolActive } from '../core/v3';
 import type { BotPublicClient } from './client';
+
+const SLIPSTREAM_TICK_SPACINGS = [1, 10, 50, 100, 200, 2_000] as const;
+const SLIPSTREAM_BRIDGE_SPACINGS = [1, 50, 100, 200] as const;
+const PANCAKE_V3_FEE_TIERS = [100, 500, 2_500, 10_000] as const;
 
 function symbolFor(address: string, tokens: Record<string, TokenInfo>): string {
   for (const token of Object.values(tokens)) {
@@ -45,9 +53,11 @@ async function readV3Pool(
   address: Address,
   blockNumber: bigint,
   config: BotConfig,
+  kind: 'univ3' | 'pancakev3',
   overridePairId?: string,
 ): Promise<PoolState | null> {
   try {
+    const slot0Abi = kind === 'pancakev3' ? pancakeV3PoolAbi : uniswapV3PoolAbi;
     const [token0, token1, fee, tickSpacing, slot0, liquidity] = await Promise.all([
       client.readContract({
         address,
@@ -75,7 +85,7 @@ async function readV3Pool(
       }),
       client.readContract({
         address,
-        abi: uniswapV3PoolAbi,
+        abi: slot0Abi,
         functionName: 'slot0',
         blockNumber,
       }),
@@ -90,22 +100,102 @@ async function readV3Pool(
     const token0Symbol = symbolFor(token0, config.tokens);
     const token1Symbol = symbolFor(token1, config.tokens);
     const pairId = overridePairId ?? pairFor(token0, token1, config.tokens, config.pairs);
+    const venuePrefix = kind === 'pancakev3' ? 'PancakeV3' : 'UniV3';
+    const router =
+      kind === 'pancakev3'
+        ? BASE_ADDRESSES.pancakeV3Router
+        : BASE_ADDRESSES.uniswapV3SwapRouter02;
 
     return {
       id: address.toLowerCase(),
-      kind: 'univ3',
+      kind,
       address,
       token0,
       token1,
       token0Symbol,
       token1Symbol,
       fee,
-      router: BASE_ADDRESSES.uniswapV3SwapRouter02,
-      label: `UniV3 ${token0Symbol}/${token1Symbol} ${(fee / 10_000).toFixed(2)}%`,
+      router,
+      label: `${venuePrefix} ${token0Symbol}/${token1Symbol} ${(fee / 10_000).toFixed(2)}%`,
       pairId,
       sqrtPriceX96: slot0[0],
       tick: slot0[1],
       tickSpacing,
+      liquidity,
+      updatedAt: Date.now(),
+      blockNumber,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readSlipstreamPool(
+  client: BotPublicClient,
+  address: Address,
+  blockNumber: bigint,
+  config: BotConfig,
+  overridePairId?: string,
+): Promise<PoolState | null> {
+  try {
+    const [token0, token1, fee, tickSpacing, slot0, liquidity] = await Promise.all([
+      client.readContract({
+        address,
+        abi: slipstreamPoolAbi,
+        functionName: 'token0',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: slipstreamPoolAbi,
+        functionName: 'token1',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: slipstreamPoolAbi,
+        functionName: 'fee',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: slipstreamPoolAbi,
+        functionName: 'tickSpacing',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: slipstreamPoolAbi,
+        functionName: 'slot0',
+        blockNumber,
+      }),
+      client.readContract({
+        address,
+        abi: slipstreamPoolAbi,
+        functionName: 'liquidity',
+        blockNumber,
+      }),
+    ]);
+
+    const token0Symbol = symbolFor(token0, config.tokens);
+    const token1Symbol = symbolFor(token1, config.tokens);
+    const pairId = overridePairId ?? pairFor(token0, token1, config.tokens, config.pairs);
+
+    return {
+      id: address.toLowerCase(),
+      kind: 'slipstream',
+      address,
+      token0,
+      token1,
+      token0Symbol,
+      token1Symbol,
+      fee,
+      tickSpacing,
+      router: BASE_ADDRESSES.slipstreamRouter,
+      label: `Slipstream ${token0Symbol}/${token1Symbol} ${(fee / 10_000).toFixed(2)}%`,
+      pairId,
+      sqrtPriceX96: slot0[0],
+      tick: slot0[1],
       liquidity,
       updatedAt: Date.now(),
       blockNumber,
@@ -120,6 +210,7 @@ async function readV2Pool(
   address: Address,
   blockNumber: bigint,
   config: BotConfig,
+  kind: 'univ2' | 'baseswap',
   overridePairId?: string,
 ): Promise<PoolState | null> {
   try {
@@ -147,18 +238,21 @@ async function readV2Pool(
     const token0Symbol = symbolFor(token0, config.tokens);
     const token1Symbol = symbolFor(token1, config.tokens);
     const pairId = overridePairId ?? pairFor(token0, token1, config.tokens, config.pairs);
+    const isBaseSwap = kind === 'baseswap';
 
     return {
       id: address.toLowerCase(),
-      kind: 'univ2',
+      kind,
       address,
       token0,
       token1,
       token0Symbol,
       token1Symbol,
-      fee: 3_000,
-      router: BASE_ADDRESSES.sushiV2Router,
-      label: `SushiV2 ${token0Symbol}/${token1Symbol} 0.30%`,
+      fee: isBaseSwap ? 2_500 : 3_000,
+      router: isBaseSwap ? BASE_ADDRESSES.baseswapV2Router : BASE_ADDRESSES.sushiV2Router,
+      label: isBaseSwap
+        ? `BaseSwap ${token0Symbol}/${token1Symbol} 0.25%`
+        : `SushiV2 ${token0Symbol}/${token1Symbol} 0.30%`,
       pairId,
       reserve0: reserves[0],
       reserve1: reserves[1],
@@ -294,7 +388,9 @@ export async function discoverPools(
     pairId: string,
     feeTiers: number[],
     includeAeroStable: boolean,
+    isBridge = false,
   ): Promise<void> => {
+    const slipSpacings = isBridge ? SLIPSTREAM_BRIDGE_SPACINGS : SLIPSTREAM_TICK_SPACINGS;
     await Promise.all([
       ...feeTiers.map(async (fee) => {
         try {
@@ -310,6 +406,34 @@ export async function discoverPools(
           // A missing fee tier should not stop discovery of the others.
         }
       }),
+      ...slipSpacings.map(async (tickSpacing) => {
+        try {
+          const pool = await client.readContract({
+            address: BASE_ADDRESSES.slipstreamFactory,
+            abi: slipstreamFactoryAbi,
+            functionName: 'getPool',
+            args: [tokenA, tokenB, tickSpacing],
+            blockNumber,
+          });
+          register('slipstream', pool, pairId);
+        } catch {
+          // Ignore unavailable Slipstream tick spacing.
+        }
+      }),
+      ...PANCAKE_V3_FEE_TIERS.map(async (fee) => {
+        try {
+          const pool = await client.readContract({
+            address: BASE_ADDRESSES.pancakeV3Factory,
+            abi: uniswapV3FactoryAbi,
+            functionName: 'getPool',
+            args: [tokenA, tokenB, fee],
+            blockNumber,
+          });
+          register('pancakev3', pool, pairId);
+        } catch {
+          // Ignore unavailable PancakeSwap V3 tier.
+        }
+      }),
       (async () => {
         try {
           const pool = await client.readContract({
@@ -322,6 +446,20 @@ export async function discoverPools(
           register('univ2', pool, pairId);
         } catch {
           // Ignore unavailable Sushi V2 pair.
+        }
+      })(),
+      (async () => {
+        try {
+          const pool = await client.readContract({
+            address: BASE_ADDRESSES.baseswapV2Factory,
+            abi: uniswapV2FactoryAbi,
+            functionName: 'getPair',
+            args: [tokenA, tokenB],
+            blockNumber,
+          });
+          register('baseswap', pool, pairId);
+        } catch {
+          // Ignore unavailable BaseSwap V2 pair.
         }
       })(),
       ...(includeAeroStable ? [false, true] : [false]).map(async (stable) => {
@@ -371,6 +509,7 @@ export async function discoverPools(
           `${pair.base.toLowerCase()}-weth`,
           [100, 500, 3_000],
           false,
+          true,
         );
       } else if (pair.base === 'WETH' && pair.quote !== 'USDC') {
         const mid = config.tokens[pair.quote];
@@ -381,34 +520,47 @@ export async function discoverPools(
           `${pair.quote.toLowerCase()}-usdc`,
           bridgeFeeTiers,
           false,
+          true,
         );
       }
     }
   }
 
-  const pools = await Promise.all(
-    [...discovered.values()].map((target) => {
-      if (target.kind === 'univ3') {
-        return readV3Pool(client, target.address, blockNumber, config, target.pairId);
-      }
-      if (target.kind === 'univ2') {
-        return readV2Pool(client, target.address, blockNumber, config, target.pairId);
-      }
-      return readAerodromePool(
-        client,
-        target.address,
-        target.stable ?? false,
-        blockNumber,
-        config,
-        target.pairId,
-      );
-    }),
-  );
+  const targets = [...discovered.values()];
+  const pools: Array<PoolState | null> = [];
+  let cursor = 0;
+  const concurrency = Math.min(8, Math.max(1, targets.length));
 
-  return pools.filter((pool): pool is PoolState => pool !== null);
+  async function readWorker(): Promise<void> {
+    while (cursor < targets.length) {
+      const target = targets[cursor++]!;
+      let state: PoolState | null;
+      if (target.kind === 'univ3' || target.kind === 'pancakev3') {
+        state = await readV3Pool(client, target.address, blockNumber, config, target.kind, target.pairId);
+      } else if (target.kind === 'slipstream') {
+        state = await readSlipstreamPool(client, target.address, blockNumber, config, target.pairId);
+      } else if (target.kind === 'univ2' || target.kind === 'baseswap') {
+        state = await readV2Pool(client, target.address, blockNumber, config, target.kind, target.pairId);
+      } else {
+        state = await readAerodromePool(
+          client,
+          target.address,
+          target.stable ?? false,
+          blockNumber,
+          config,
+          target.pairId,
+        );
+      }
+      pools.push(state);
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => readWorker()));
+
+  return pools.filter((pool): pool is PoolState => pool !== null && isPoolActive(pool));
 }
 
-/** Refresh slot0/liquidity (V3) and reserves (V2/Aerodrome) in one multicall. */
+/** Refresh slot0/liquidity/fee (CL) and reserves (V2/Aerodrome) in one multicall. */
 export async function refreshPools(
   client: BotPublicClient,
   pools: PoolState[],
@@ -418,6 +570,8 @@ export async function refreshPools(
 
   type ContractCall =
     | { address: Address; abi: typeof uniswapV3PoolAbi; functionName: 'slot0' | 'liquidity' }
+    | { address: Address; abi: typeof pancakeV3PoolAbi; functionName: 'slot0' }
+    | { address: Address; abi: typeof slipstreamPoolAbi; functionName: 'slot0' | 'liquidity' | 'fee' }
     | { address: Address; abi: typeof uniswapV2PairAbi; functionName: 'getReserves' }
     | { address: Address; abi: typeof aerodromePoolAbi; functionName: 'getReserves' };
 
@@ -432,7 +586,18 @@ export async function refreshPools(
         { address: pool.address, abi: uniswapV3PoolAbi, functionName: 'slot0' },
         { address: pool.address, abi: uniswapV3PoolAbi, functionName: 'liquidity' },
       );
-    } else if (pool.kind === 'univ2') {
+    } else if (pool.kind === 'pancakev3') {
+      contracts.push(
+        { address: pool.address, abi: pancakeV3PoolAbi, functionName: 'slot0' },
+        { address: pool.address, abi: uniswapV3PoolAbi, functionName: 'liquidity' },
+      );
+    } else if (pool.kind === 'slipstream') {
+      contracts.push(
+        { address: pool.address, abi: slipstreamPoolAbi, functionName: 'slot0' },
+        { address: pool.address, abi: slipstreamPoolAbi, functionName: 'liquidity' },
+        { address: pool.address, abi: slipstreamPoolAbi, functionName: 'fee' },
+      );
+    } else if (pool.kind === 'univ2' || pool.kind === 'baseswap') {
       contracts.push({
         address: pool.address,
         abi: uniswapV2PairAbi,
@@ -456,7 +621,7 @@ export async function refreshPools(
 
     const now = Date.now();
     for (const slot of slots) {
-      if (slot.kind === 'univ3') {
+      if (slot.kind === 'univ3' || slot.kind === 'pancakev3') {
         const slot0Result = results[slot.index];
         const liquidityResult = results[slot.index + 1];
 
@@ -476,6 +641,35 @@ export async function refreshPools(
 
         if (liquidityResult?.status === 'success') {
           slot.pool.liquidity = liquidityResult.result as bigint;
+        }
+      } else if (slot.kind === 'slipstream') {
+        const slot0Result = results[slot.index];
+        const liquidityResult = results[slot.index + 1];
+        const feeResult = results[slot.index + 2];
+
+        if (slot0Result?.status === 'success') {
+          const slot0 = slot0Result.result as readonly [
+            bigint,
+            number,
+            number,
+            number,
+            number,
+            boolean,
+          ];
+          slot.pool.sqrtPriceX96 = slot0[0];
+          slot.pool.tick = slot0[1];
+        }
+
+        if (liquidityResult?.status === 'success') {
+          slot.pool.liquidity = liquidityResult.result as bigint;
+        }
+
+        if (feeResult?.status === 'success') {
+          const dynamicFee = Number(feeResult.result);
+          if (Number.isFinite(dynamicFee) && dynamicFee >= 0 && dynamicFee < 1_000_000) {
+            slot.pool.fee = dynamicFee;
+            slot.pool.label = `Slipstream ${slot.pool.token0Symbol}/${slot.pool.token1Symbol} ${(dynamicFee / 10_000).toFixed(2)}%`;
+          }
         }
       } else {
         const reservesResult = results[slot.index];

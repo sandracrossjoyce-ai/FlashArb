@@ -3,7 +3,7 @@ import { PROVIDER_FEE_BPS, type Opportunity, type ProviderName, type TokenInfo }
 import { selectFlashProvider, type ProviderLiquidity } from '../chain/liquidity';
 import { BPS, ceilDiv } from './amm';
 import type { PairConfig, PoolState, QuoteEvaluation, QuoteV3Fn } from './types';
-import { candidateLoanSizes, isPoolActive } from './v3';
+import { candidateLoanSizes, isConcentratedPool, isPoolActive } from './v3';
 
 export interface BestSpreadObservation {
   buyPoolId: string;
@@ -158,6 +158,9 @@ function toOpportunity(input: DetectInput, candidate: Candidate): Opportunity {
         amountIn: candidate.amountIn.toString(),
         amountOut: candidate.amountOutFirst.toString(),
         ...(candidate.buyPool.fee !== undefined ? { fee: candidate.buyPool.fee } : {}),
+        ...(candidate.buyPool.tickSpacing !== undefined
+          ? { tickSpacing: candidate.buyPool.tickSpacing }
+          : {}),
         ...(candidate.buyPool.stable !== undefined ? { stable: candidate.buyPool.stable } : {}),
         ...(candidate.buyPool.factory ? { factory: candidate.buyPool.factory } : {}),
         ...(candidate.buyPool.router ? { router: candidate.buyPool.router } : {}),
@@ -173,6 +176,9 @@ function toOpportunity(input: DetectInput, candidate: Candidate): Opportunity {
         amountIn: candidate.amountOutFirst.toString(),
         amountOut: candidate.amountOutFinal.toString(),
         ...(candidate.sellPool.fee !== undefined ? { fee: candidate.sellPool.fee } : {}),
+        ...(candidate.sellPool.tickSpacing !== undefined
+          ? { tickSpacing: candidate.sellPool.tickSpacing }
+          : {}),
         ...(candidate.sellPool.stable !== undefined ? { stable: candidate.sellPool.stable } : {}),
         ...(candidate.sellPool.factory ? { factory: candidate.sellPool.factory } : {}),
         ...(candidate.sellPool.router ? { router: candidate.sellPool.router } : {}),
@@ -191,14 +197,14 @@ export async function detectOpportunities(input: DetectInput): Promise<Opportuni
     (pool) => pool.pairId === input.pair.id && isPoolActive(pool),
   );
   const v3Pools = pairPools
-    .filter((pool) => pool.kind === 'univ3')
+    .filter((pool) => isConcentratedPool(pool.kind))
     .sort((a, b) => {
       const left = a.liquidity ?? 0n;
       const right = b.liquidity ?? 0n;
       return left < right ? 1 : left > right ? -1 : 0;
     })
-    .slice(0, 4);
-  const nonV3Pools = pairPools.filter((pool) => pool.kind !== 'univ3');
+    .slice(0, 6);
+  const nonV3Pools = pairPools.filter((pool) => !isConcentratedPool(pool.kind));
   const pools = [...v3Pools, ...nonV3Pools];
 
   if (pools.length < 2 || input.basePriceUsd <= 0) return [];

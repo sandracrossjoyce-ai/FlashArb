@@ -43,6 +43,14 @@ export const BASE_ADDRESSES = {
   sushiV2Router: '0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891',
   aerodromeFactory: '0x420DD381b31aEf6683db6B902084cB0FFECe40Da',
   aerodromeRouter: '0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43',
+  slipstreamFactory: '0x5e7BB104d84c7CB9B682AaC2F3d509f5F406809A',
+  slipstreamRouter: '0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5',
+  slipstreamQuoter: '0x254cF9E1E6e233aa1AC962CB9B05b2cfeAaE15b0',
+  pancakeV3Factory: '0x0BFbCF9fa4f9C56B0F40a671Ad40E0805A091865',
+  pancakeV3Router: '0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86',
+  pancakeV3QuoterV2: '0xB048Bbc1Ee6b733FFfCFb9e9CeF7375518e25997',
+  baseswapV2Factory: '0xFDa619b6d20975be80A10332cD39b9a4b0FAa8BB',
+  baseswapV2Router: '0x327Df1E6de05895d2ab08513aaDD9313Fe505d86',
   multicall3: '0xcA11bde05977b3631167028862bE2a173976CA11',
 } as const satisfies Record<string, Address>;
 

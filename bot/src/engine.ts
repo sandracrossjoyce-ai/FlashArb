@@ -48,6 +48,7 @@ import type { PoolState } from './core/types';
 import {
   getTokenPriceUsd,
   getWethPriceUsd,
+  isConcentratedPool,
   isPoolActive,
   makeQuotePool,
   quotePoolLocal,
@@ -940,7 +941,7 @@ export class ArbEngine {
     const baseIsToken0 = pool.token0.toLowerCase() === base.address.toLowerCase();
     let quotePerBase = 0;
 
-    if (pool.kind === 'univ3' && pool.sqrtPriceX96 && pool.sqrtPriceX96 > 0n) {
+    if (isConcentratedPool(pool.kind) && pool.sqrtPriceX96 && pool.sqrtPriceX96 > 0n) {
       const decimals0 = baseIsToken0 ? base.decimals : quote.decimals;
       const decimals1 = baseIsToken0 ? quote.decimals : base.decimals;
       const token1PerToken0 = priceFromSqrtPriceX96(pool.sqrtPriceX96, decimals0, decimals1);

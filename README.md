@@ -8,12 +8,12 @@ A Base-first flash-loan arbitrage monorepo: a Foundry atomic executor contract, 
 
 | Check | Result |
 | --- | --- |
-| `forge test` | 21 passing (plus optional live Base fork suite gated by `RUN_FORK_TESTS=true`) |
-| `npm test` | 100 passing (18 Vitest suites) |
+| `forge test` | 23 passing (including Slipstream CL; plus optional live Base fork suite gated by `RUN_FORK_TESTS=true`) |
+| `npm test` | 102 passing (18 Vitest suites) |
 | `npm run typecheck` | clean (`@fla/bot` + `@fla/web`) |
 | `npm run build` | clean (`tsup` + `next build`) |
-| Base address bytecode | 26/26 verified on Base mainnet |
-| `npm run verify:quotes` | 172 canonical quotes, 0 wei mismatches |
+| Base address bytecode | 34/34 verified on Base mainnet |
+| `npm run verify:quotes` | 98 canonical WETH/USDC quotes across UniV3, Slipstream CL, PancakeV3, AeroV2 — 0 wei mismatches |
 | GBDT export parity | 40 rows; max Python ↔ TypeScript probability diff 5.6e-17 |
 | Postgres + Redis round-trip | totals reload, shared snapshot, and scan-lock handoff verified |
 | Docker Compose stack | verified end-to-end (`bot`, `web`, `postgres`, `redis`) |
@@ -25,7 +25,7 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 
 | Package | Stack | Purpose |
 | --- | --- | --- |
-| `contracts/` | Solidity 0.8.28, Foundry, OpenZeppelin 5 | Atomic executor for Aave V3, Morpho Blue, and Balancer V2 flash loans, with typed Uniswap V3, SushiSwap V2, and Aerodrome V2 swaps |
+| `contracts/` | Solidity 0.8.28, Foundry, OpenZeppelin 5 | Atomic executor for Aave V3, Morpho Blue, and Balancer V2 flash loans, with typed Uniswap V3, Aerodrome Slipstream CL, PancakeSwap V3, Aerodrome V2, SushiSwap V2, and BaseSwap V2 swaps |
 | `bot/` | TypeScript, viem, Fastify, pino, pg, redis, Vitest | Multi-DEX pool discovery, local V3/V2 quoting, 2-hop & 3-hop triangular detection, liquidity-aware flash-loan routing, planning, simulation/execution, risk control, Telegram alerts, dashboard API |
 | `web/` | Next.js 15, React 19, wagmi v2, RainbowKit | Read-only 4-tab dashboard: Overview, Markets & Pools, live Profit Calculator, and Activity Log, with wallet connect and custom Flash Arb favicons |
 | `shared/` | TypeScript | Domain types, Base mainnet addresses, ABIs, fee constants, formatting |
@@ -34,7 +34,7 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 
 ## Key capabilities & design
 
-- **Multi-DEX 2-hop & 3-hop triangular detection.** Discovers and quotes **Uniswap V3** (multiple fee tiers), **SushiSwap V2**, and **Aerodrome V2** (volatile and stable pools) across **15 registered Base pairs** — 7 USDC-quoted blue-chip pairs (`weth-usdc`, `cbbtc-usdc`, `aero-usdc`, `cbeth-usdc`, `wsteth-usdc`, `weeth-usdc`, `eurc-usdc`) and 8 WETH-borrowed high-volatility pairs (`weth-virtual`, `weth-brett`, `weth-degen`, `weth-toshi`, `weth-aero`, `weth-well`, `weth-morpho`, `weth-link`) plus bridge pools for 3-hop `WETH ↔ Token ↔ USDC` triangular routes.
+- **6-DEX 2-hop & 3-hop triangular detection.** Discovers and quotes **Uniswap V3**, **Aerodrome Slipstream CL** (with live dynamic fee tracking), **PancakeSwap V3**, **Aerodrome V2**, **SushiSwap V2**, and **BaseSwap V2** across **15 registered Base pairs** — 7 USDC-quoted blue-chip pairs (`weth-usdc`, `cbbtc-usdc`, `aero-usdc`, `cbeth-usdc`, `wsteth-usdc`, `weeth-usdc`, `eurc-usdc`) and 8 WETH-borrowed high-volatility pairs (`weth-virtual`, `weth-brett`, `weth-degen`, `weth-toshi`, `weth-aero`, `weth-well`, `weth-morpho`, `weth-link`) plus bridge pools for 3-hop `WETH ↔ Token ↔ USDC` triangular routes.
 - **Automatic liquidity-aware flash-loan routing.** `FlashLiquidityTracker` reads live Balancer V2 Vault (0% fee), Morpho Blue (0% fee), and Aave V3 `aToken` (0.05% fee) balances in a single batched multicall and automatically selects the lowest-fee provider with enough liquidity for each trade size.
 - **Local quotes first & RPC-budget friendly.** Runs exact Uniswap V3 tick-window math, SushiSwap V2 constant-product math, and Aerodrome V2 volatile math in-process, with optional `LOCAL_QUOTES_ONLY=true`, `SCAN_MIN_INTERVAL_MS`, WebSocket `newHeads` header reuse, and quote memoization to stay comfortably within free-tier RPC limits.
 - **On-chain profit gate & push/pull settlement.** `FlashArbExecutor` enforces non-zero `minAmountOut` on every leg, settles Balancer V2 via push (`safeTransfer`) and Aave V3 / Morpho Blue via exact approval, and reverts the entire atomic transaction if net profit does not clear `minProfit`.
@@ -151,11 +151,17 @@ chmod 600 .env
 # Edit .env with your RPC_URL, WS_URL, EXECUTOR_ADDRESS, PAIRS, TELEGRAM_*, and a strong BOT_API_ADMIN_TOKEN
 
 # 2. Build and start all 4 containers
-docker compose -f infra/docker-compose.yml up -d --build
+docker compose --env-file .env -f infra/docker-compose.yml up -d --build
 
 # 3. Verify health
-docker compose -f infra/docker-compose.yml ps
+docker compose --env-file .env -f infra/docker-compose.yml ps
 curl http://127.0.0.1:8787/api/health
+```
+
+### Updating the VPS after pushing new commits
+
+```bash
+cd /www/wwwroot/synthscribeai.com && git pull origin main && docker compose --env-file .env -f infra/docker-compose.yml up -d --build
 ```
 
 - By default `infra/docker-compose.yml` binds both `8787` (bot API) and `3000` (web dashboard) to `127.0.0.1` only so neither is exposed directly to the internet.
@@ -189,6 +195,9 @@ export BALANCER_VAULT=0xBA12222222228d8Ba445958a75a0704d566BF2C8
 export UNISWAP_V3_ROUTER=0x2626664c2603336E57B271c5C0b26F421741e481
 export SUSHI_V2_ROUTER=0x6BDED42c6DA8FBf0d2bA55B2fa120C5e0c8D7891
 export AERODROME_ROUTER=0xcF77a3Ba9A5CA399B7c97c74d54e5b1Beb874E43
+export SLIPSTREAM_ROUTER=0xBE6D8f0d05cC4be24d5167a3eF062215bE6D18a5
+export PANCAKE_V3_ROUTER=0x678Aa4bF4E210cf2166753e054d5b7c31cc7fa86
+export BASESWAP_V2_ROUTER=0x327Df1E6de05895d2ab08513aaDD9313Fe505d86
 export KEEPER=0x...
 export OWNER=0x...
 

@@ -12,6 +12,7 @@ import { IBalancerVault } from "./interfaces/IBalancerVault.sol";
 import { IUniswapV3SwapRouter02 } from "./interfaces/IUniswapV3SwapRouter02.sol";
 import { IUniswapV2Router02 } from "./interfaces/IUniswapV2Router02.sol";
 import { IAerodromeRouter } from "./interfaces/IAerodromeRouter.sol";
+import { ISlipstreamRouter } from "./interfaces/ISlipstreamRouter.sol";
 
 /**
  * @title FlashArbExecutor
@@ -36,6 +37,7 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
     uint8 public constant SWAP_UNISWAP_V3 = 0;
     uint8 public constant SWAP_UNISWAP_V2 = 1;
     uint8 public constant SWAP_AERODROME = 2;
+    uint8 public constant SWAP_SLIPSTREAM = 3;
 
     address public immutable aavePool;
     address public immutable morpho;
@@ -57,9 +59,9 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
         address tokenOut;
         uint256 amountIn; // 0 => use the full tokenIn balance
         uint256 minAmountOut;
-        uint24 fee; // Uniswap V3 only
-        bool stable; // Aerodrome only
-        address factory; // Aerodrome only
+        uint24 fee; // Uniswap V3 / PancakeSwap V3 fee OR Slipstream positive tickSpacing
+        bool stable; // Aerodrome V2 only
+        address factory; // Aerodrome V2 only
     }
 
     struct ArbParams {
@@ -199,12 +201,15 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
     function _validateSwaps(SwapCall[] calldata swaps) private view {
         for (uint256 i = 0; i < swaps.length; i++) {
             SwapCall calldata s = swaps[i];
-            if (s.kind > SWAP_AERODROME) revert InvalidSwapKind();
+            if (s.kind > SWAP_SLIPSTREAM) revert InvalidSwapKind();
             if (!allowedRouters[s.router]) revert InvalidRouter();
             if (s.tokenIn == address(0) || s.tokenOut == address(0)) revert InvalidToken();
             if (s.tokenIn == s.tokenOut) revert InvalidToken();
             if (s.minAmountOut == 0) revert ZeroMinOut();
             if (s.kind == SWAP_AERODROME && s.factory == address(0)) revert InvalidToken();
+            if (s.kind == SWAP_SLIPSTREAM && (s.fee == 0 || s.fee > uint24(type(int24).max))) {
+                revert InvalidSwapKind();
+            }
         }
     }
 
@@ -240,7 +245,7 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
                     .swapExactTokensForTokens(
                         amountIn, s.minAmountOut, path, address(this), block.timestamp
                     );
-            } else {
+            } else if (s.kind == SWAP_AERODROME) {
                 IAerodromeRouter.Route[] memory routes = new IAerodromeRouter.Route[](1);
                 routes[0] = IAerodromeRouter.Route({
                     from: s.tokenIn, to: s.tokenOut, stable: s.stable, factory: s.factory
@@ -248,6 +253,20 @@ contract FlashArbExecutor is Ownable, ReentrancyGuard {
                 IAerodromeRouter(s.router)
                     .swapExactTokensForTokens(
                         amountIn, s.minAmountOut, routes, address(this), block.timestamp
+                    );
+            } else {
+                ISlipstreamRouter(s.router)
+                    .exactInputSingle(
+                        ISlipstreamRouter.ExactInputSingleParams({
+                            tokenIn: s.tokenIn,
+                            tokenOut: s.tokenOut,
+                            tickSpacing: int24(int256(uint256(s.fee))),
+                            recipient: address(this),
+                            deadline: block.timestamp,
+                            amountIn: amountIn,
+                            amountOutMinimum: s.minAmountOut,
+                            sqrtPriceLimitX96: 0
+                        })
                     );
             }
 

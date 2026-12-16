@@ -10,6 +10,7 @@ import { FlashArbExecutor } from "../src/FlashArbExecutor.sol";
 import { IUniswapV3SwapRouter02 } from "../src/interfaces/IUniswapV3SwapRouter02.sol";
 import { IUniswapV2Router02 } from "../src/interfaces/IUniswapV2Router02.sol";
 import { IAerodromeRouter } from "../src/interfaces/IAerodromeRouter.sol";
+import { ISlipstreamRouter } from "../src/interfaces/ISlipstreamRouter.sol";
 
 contract MockERC20 is ERC20 {
     constructor(string memory name, string memory symbol) ERC20(name, symbol) { }
@@ -194,6 +195,34 @@ contract MockAerodromeRouter {
     }
 }
 
+contract MockSlipstreamRouter {
+    using SafeERC20 for IERC20;
+
+    mapping(address => mapping(address => uint256)) public rateBps;
+    int24 public lastTickSpacing;
+
+    function setRate(address tokenIn, address tokenOut, uint256 rate) external {
+        rateBps[tokenIn][tokenOut] = rate;
+    }
+
+    function exactInputSingle(ISlipstreamRouter.ExactInputSingleParams calldata params)
+        external
+        payable
+        returns (uint256 amountOut)
+    {
+        require(params.tickSpacing > 0, "tickSpacing");
+        require(params.deadline >= block.timestamp, "deadline");
+        lastTickSpacing = params.tickSpacing;
+        uint256 rate = rateBps[params.tokenIn][params.tokenOut];
+        require(rate > 0, "rate not set");
+        amountOut = (params.amountIn * rate) / 10_000;
+        require(amountOut >= params.amountOutMinimum, "slippage");
+
+        IERC20(params.tokenIn).safeTransferFrom(msg.sender, address(this), params.amountIn);
+        IERC20(params.tokenOut).safeTransfer(params.recipient, amountOut);
+    }
+}
+
 contract FlashArbExecutorTest is Test {
     MockERC20 internal weth;
     MockERC20 internal usdc;
@@ -203,6 +232,7 @@ contract FlashArbExecutorTest is Test {
     MockUniswapV3Router internal v3Router;
     MockUniswapV2Router internal v2Router;
     MockAerodromeRouter internal aerodromeRouter;
+    MockSlipstreamRouter internal slipstreamRouter;
     FlashArbExecutor internal executor;
 
     address internal alice = makeAddr("alice");
@@ -220,11 +250,13 @@ contract FlashArbExecutorTest is Test {
         v3Router = new MockUniswapV3Router();
         v2Router = new MockUniswapV2Router();
         aerodromeRouter = new MockAerodromeRouter();
+        slipstreamRouter = new MockSlipstreamRouter();
 
         executor = new FlashArbExecutor(address(aave), address(morpho), address(balancer));
         executor.setRouter(address(v3Router), true);
         executor.setRouter(address(v2Router), true);
         executor.setRouter(address(aerodromeRouter), true);
+        executor.setRouter(address(slipstreamRouter), true);
 
         // Liquidity for the flash loan providers and the mock venues.
         weth.mint(address(aave), 1_000_000e18);
@@ -236,6 +268,8 @@ contract FlashArbExecutorTest is Test {
         usdc.mint(address(v2Router), 1_000_000e18);
         weth.mint(address(aerodromeRouter), 1_000_000e18);
         usdc.mint(address(aerodromeRouter), 1_000_000e18);
+        weth.mint(address(slipstreamRouter), 1_000_000e18);
+        usdc.mint(address(slipstreamRouter), 1_000_000e18);
 
         // 1 WETH -> 1 USDC, then 1 USDC -> 1.02 WETH.
         v3Router.setRate(address(weth), address(usdc), 10_000);
@@ -244,6 +278,8 @@ contract FlashArbExecutorTest is Test {
         v2Router.setRate(address(usdc), address(weth), 10_200);
         aerodromeRouter.setRate(address(weth), address(usdc), 10_000);
         aerodromeRouter.setRate(address(usdc), address(weth), 10_200);
+        slipstreamRouter.setRate(address(weth), address(usdc), 10_000);
+        slipstreamRouter.setRate(address(usdc), address(weth), 10_200);
     }
 
     function _params(uint8 provider, uint8 kind)
@@ -252,29 +288,31 @@ contract FlashArbExecutorTest is Test {
         returns (FlashArbExecutor.ArbParams memory params)
     {
         FlashArbExecutor.SwapCall[] memory swaps = new FlashArbExecutor.SwapCall[](2);
+        address router = kind == 0
+            ? address(v3Router)
+            : kind == 1
+                ? address(v2Router)
+                : kind == 2 ? address(aerodromeRouter) : address(slipstreamRouter);
+        uint24 feeOrSpacing = kind == 3 ? 100 : 500;
         swaps[0] = FlashArbExecutor.SwapCall({
             kind: kind,
-            router: kind == 0
-                ? address(v3Router)
-                : kind == 1 ? address(v2Router) : address(aerodromeRouter),
+            router: router,
             tokenIn: address(weth),
             tokenOut: address(usdc),
             amountIn: 0,
             minAmountOut: 1_000e18,
-            fee: 500,
+            fee: feeOrSpacing,
             stable: false,
             factory: kind == 2 ? aerodromeFactory : address(0)
         });
         swaps[1] = FlashArbExecutor.SwapCall({
             kind: kind,
-            router: kind == 0
-                ? address(v3Router)
-                : kind == 1 ? address(v2Router) : address(aerodromeRouter),
+            router: router,
             tokenIn: address(usdc),
             tokenOut: address(weth),
             amountIn: 0,
             minAmountOut: 1_000e18,
-            fee: 500,
+            fee: feeOrSpacing,
             stable: false,
             factory: kind == 2 ? aerodromeFactory : address(0)
         });
@@ -357,6 +395,21 @@ contract FlashArbExecutorTest is Test {
     function test_aerodromeRouteWorks() public {
         executor.execute(_params(0, 2));
         assertEq(weth.balanceOf(address(executor)), 0);
+    }
+
+    function test_slipstreamRouteWorks() public {
+        uint256 ownerBefore = weth.balanceOf(address(this));
+        executor.execute(_params(1, 3));
+        assertEq(weth.balanceOf(address(this)), ownerBefore + 20e18);
+        assertEq(weth.balanceOf(address(executor)), 0);
+        assertEq(slipstreamRouter.lastTickSpacing(), 100);
+    }
+
+    function test_revertsOnSlipstreamZeroTickSpacing() public {
+        FlashArbExecutor.ArbParams memory params = _params(1, 3);
+        params.swaps[0].fee = 0;
+        vm.expectRevert(FlashArbExecutor.InvalidSwapKind.selector);
+        executor.execute(params);
     }
 
     function test_revertsOnAerodromeWithoutFactory() public {

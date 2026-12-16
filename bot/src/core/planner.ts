@@ -38,11 +38,15 @@ function toSwapCall(
 ): SwapCall | null {
   if (minAmountOut <= 0n) return null;
 
-  if (leg.kind === 'univ3') {
+  if (leg.kind === 'univ3' || leg.kind === 'pancakev3') {
     if (leg.fee === undefined) return null;
+    const defaultRouter =
+      leg.kind === 'pancakev3'
+        ? BASE_ADDRESSES.pancakeV3Router
+        : (v3RouterOverride ?? BASE_ADDRESSES.uniswapV3SwapRouter02);
     return {
       kind: SWAP_KIND.uniswapV3,
-      router: leg.router ?? v3RouterOverride ?? BASE_ADDRESSES.uniswapV3SwapRouter02,
+      router: leg.router ?? defaultRouter,
       tokenIn,
       tokenOut,
       amountIn: 0n,
@@ -53,10 +57,29 @@ function toSwapCall(
     };
   }
 
-  if (leg.kind === 'univ2') {
+  if (leg.kind === 'slipstream') {
+    if (leg.tickSpacing === undefined || leg.tickSpacing <= 0) return null;
+    return {
+      kind: SWAP_KIND.slipstream,
+      router: leg.router ?? BASE_ADDRESSES.slipstreamRouter,
+      tokenIn,
+      tokenOut,
+      amountIn: 0n,
+      minAmountOut,
+      fee: leg.tickSpacing,
+      stable: false,
+      factory: ZERO_ADDRESS,
+    };
+  }
+
+  if (leg.kind === 'univ2' || leg.kind === 'baseswap') {
+    const defaultRouter =
+      leg.kind === 'baseswap'
+        ? BASE_ADDRESSES.baseswapV2Router
+        : BASE_ADDRESSES.sushiV2Router;
     return {
       kind: SWAP_KIND.uniswapV2,
-      router: leg.router ?? BASE_ADDRESSES.sushiV2Router,
+      router: leg.router ?? defaultRouter,
       tokenIn,
       tokenOut,
       amountIn: 0n,

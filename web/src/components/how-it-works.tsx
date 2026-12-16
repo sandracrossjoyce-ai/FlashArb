@@ -47,8 +47,9 @@ export function HowItWorks() {
             <div>
               <strong>Watch Prices Across Exchanges</strong>
               <p className="muted">
-                Every few seconds, the bot compares token prices across Uniswap, SushiSwap, and
-                Aerodrome on Base, checking both direct 2-step and triangular 3-step loops.
+                Every few seconds, the bot compares token prices across Uniswap V3, Aerodrome
+                Slipstream, PancakeSwap V3, Aerodrome V2, SushiSwap, and BaseSwap on Base, checking
+                both direct 2-step and triangular 3-step loops.
               </p>
             </div>
           </div>

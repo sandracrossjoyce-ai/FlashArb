@@ -23,6 +23,9 @@ contract Deploy is Script {
         address uniswapV3Router = vm.envAddress("UNISWAP_V3_ROUTER");
         address sushiRouter = vm.envAddress("SUSHI_V2_ROUTER");
         address aerodromeRouter = vm.envAddress("AERODROME_ROUTER");
+        address slipstreamRouter = vm.envOr("SLIPSTREAM_ROUTER", address(0));
+        address pancakeV3Router = vm.envOr("PANCAKE_V3_ROUTER", address(0));
+        address baseswapV2Router = vm.envOr("BASESWAP_V2_ROUTER", address(0));
 
         uint256 privateKey = vm.envUint("PRIVATE_KEY");
         address deployer = vm.addr(privateKey);
@@ -35,6 +38,9 @@ contract Deploy is Script {
         executor.setRouter(uniswapV3Router, true);
         executor.setRouter(sushiRouter, true);
         executor.setRouter(aerodromeRouter, true);
+        if (slipstreamRouter != address(0)) executor.setRouter(slipstreamRouter, true);
+        if (pancakeV3Router != address(0)) executor.setRouter(pancakeV3Router, true);
+        if (baseswapV2Router != address(0)) executor.setRouter(baseswapV2Router, true);
         executor.setKeeper(keeper);
         executor.setProfitRecipient(owner);
 

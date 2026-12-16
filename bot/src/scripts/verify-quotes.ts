@@ -6,7 +6,7 @@ import { createPublicClientFor } from '../chain/client';
 import { discoverPools, refreshPools } from '../chain/discovery';
 import { refreshTicks } from '../chain/ticks';
 import { loadConfig } from '../config';
-import { quoteAerodrome, quotePoolLocal, quoteV3 } from '../core/v3';
+import { isConcentratedPool, quoteAerodrome, quotePoolLocal, quoteSlipstream, quoteV3 } from '../core/v3';
 import type { PoolState } from '../core/types';
 
 const SIZES: Record<string, number[]> = {
@@ -44,8 +44,8 @@ async function main(): Promise<void> {
   let skipped = 0;
 
   for (const pool of pools) {
-    if (pool.kind === 'univ2') continue;
-    if (pool.kind === 'univ3' && !pool.ticks) {
+    if (pool.kind === 'univ2' || pool.kind === 'baseswap') continue;
+    if (isConcentratedPool(pool.kind) && !pool.ticks) {
       console.log(`SKIP ${pool.label} (${pool.address}): no local tick data`);
       continue;
     }
@@ -72,14 +72,23 @@ async function main(): Promise<void> {
         const canonical =
           pool.kind === 'aerodrome'
             ? await quoteAerodrome(client, pool, direction.tokenIn, amountIn, block)
-            : await quoteV3(
-                client,
-                pool,
-                direction.tokenIn,
-                direction.tokenOut,
-                amountIn,
-                block,
-              );
+            : pool.kind === 'slipstream'
+              ? await quoteSlipstream(
+                  client,
+                  pool,
+                  direction.tokenIn,
+                  direction.tokenOut,
+                  amountIn,
+                  block,
+                )
+              : await quoteV3(
+                  client,
+                  pool,
+                  direction.tokenIn,
+                  direction.tokenOut,
+                  amountIn,
+                  block,
+                );
         checked++;
 
         const difference = local > canonical ? local - canonical : canonical - local;

@@ -10,7 +10,7 @@ import {
 import { selectFlashProvider, type ProviderLiquidity } from '../chain/liquidity';
 import { BPS, ceilDiv } from './amm';
 import type { PoolState, QuoteV3Fn } from './types';
-import { candidateLoanSizes, isPoolActive, poolHasTokens } from './v3';
+import { candidateLoanSizes, isConcentratedPool, isPoolActive, poolHasTokens } from './v3';
 
 export interface TriangularDetectInput {
   weth: TokenInfo;
@@ -68,14 +68,14 @@ function selectEdgePools(pools: PoolState[], tokenA: TokenInfo, tokenB: TokenInf
     (pool) => isPoolActive(pool) && poolHasTokens(pool, tokenA.address, tokenB.address),
   );
   const v3 = matching
-    .filter((pool) => pool.kind === 'univ3')
+    .filter((pool) => isConcentratedPool(pool.kind))
     .sort((a, b) => {
       const left = a.liquidity ?? 0n;
       const right = b.liquidity ?? 0n;
       return left < right ? 1 : left > right ? -1 : 0;
     })
-    .slice(0, 2);
-  const nonV3 = matching.filter((pool) => pool.kind !== 'univ3').slice(0, 1);
+    .slice(0, 3);
+  const nonV3 = matching.filter((pool) => !isConcentratedPool(pool.kind)).slice(0, 1);
   return [...v3, ...nonV3];
 }
 
@@ -155,6 +155,7 @@ function toLeg(hop: HopSpec, amountIn: bigint, amountOut: bigint): RouteLeg {
     amountIn: amountIn.toString(),
     amountOut: amountOut.toString(),
     ...(hop.pool.fee !== undefined ? { fee: hop.pool.fee } : {}),
+    ...(hop.pool.tickSpacing !== undefined ? { tickSpacing: hop.pool.tickSpacing } : {}),
     ...(hop.pool.stable !== undefined ? { stable: hop.pool.stable } : {}),
     ...(hop.pool.factory ? { factory: hop.pool.factory } : {}),
     ...(hop.pool.router ? { router: hop.pool.router } : {}),

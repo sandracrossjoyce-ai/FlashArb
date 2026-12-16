@@ -1,7 +1,13 @@
 export type Address = `0x${string}`;
 export type Hex = `0x${string}`;
 
-export type PoolKind = 'univ3' | 'univ2' | 'aerodrome';
+export type PoolKind =
+  | 'univ3'
+  | 'univ2'
+  | 'aerodrome'
+  | 'slipstream'
+  | 'pancakev3'
+  | 'baseswap';
 export type ProviderName = 'aave' | 'morpho' | 'balancer';
 export type BotMode = 'paper' | 'live';
 export type AiScorerMode = 'off' | 'shadow' | 'enforce';
@@ -39,6 +45,7 @@ export interface PoolInfo {
   token0Symbol: string;
   token1Symbol: string;
   fee?: number;
+  tickSpacing?: number;
   stable?: boolean;
   factory?: Address;
   router?: Address;
@@ -56,6 +63,7 @@ export interface RouteLeg {
   amountIn: string;
   amountOut: string;
   fee?: number;
+  tickSpacing?: number;
   stable?: boolean;
   factory?: Address;
   router?: Address;
@@ -230,7 +238,7 @@ export interface DashboardData {
 }
 
 export interface SwapCall {
-  kind: 0 | 1 | 2;
+  kind: 0 | 1 | 2 | 3;
   router: Address;
   tokenIn: Address;
   tokenOut: Address;

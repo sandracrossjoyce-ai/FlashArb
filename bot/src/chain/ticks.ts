@@ -1,5 +1,6 @@
-import { uniswapV3PoolAbi } from '@fla/shared';
+import { slipstreamPoolAbi, uniswapV3PoolAbi } from '@fla/shared';
 import type { PoolState } from '../core/types';
+import { isConcentratedPool } from '../core/v3';
 import type { BotPublicClient } from './client';
 
 /**
@@ -47,7 +48,8 @@ export async function refreshTicks(
 }
 
 function needsRefresh(pool: PoolState, now: number): boolean {
-  if (pool.kind !== 'univ3') return false;
+  if (!isConcentratedPool(pool.kind)) return false;
+  if (pool.liquidity === undefined || pool.liquidity <= 0n) return false;
   if (
     pool.tick === undefined ||
     pool.ticks === undefined ||
@@ -119,10 +121,11 @@ async function loadPoolTicks(
 
   const ticks = new Map<number, bigint>();
   if (initialized.length > 0) {
+    const tickAbi = pool.kind === 'slipstream' ? slipstreamPoolAbi : uniswapV3PoolAbi;
     const tickResults = await client.multicall({
       contracts: initialized.map((initializedTick) => ({
         address: pool.address,
-        abi: uniswapV3PoolAbi,
+        abi: tickAbi,
         functionName: 'ticks' as const,
         args: [initializedTick] as const,
       })),

@@ -252,4 +252,99 @@ describe('buildArbPlan', () => {
 
     expect(plan).toBeNull();
   });
+
+  it('builds a cross-DEX plan combining Slipstream CL, PancakeSwap V3, and BaseSwap V2', () => {
+    const slipstreamToPancake = opportunity({
+      provider: 'morpho',
+      legs: [
+        {
+          poolId: 'slipstream-100',
+          kind: 'slipstream',
+          venue: 'Slipstream WETH/USDC 0.01%',
+          tokenIn: WETH,
+          tokenOut: USDC,
+          tokenInSymbol: 'WETH',
+          tokenOutSymbol: 'USDC',
+          amountIn: (10n * 10n ** 18n).toString(),
+          amountOut: (30_000n * 10n ** 6n).toString(),
+          fee: 100,
+          tickSpacing: 100,
+          router: BASE_ADDRESSES.slipstreamRouter,
+        },
+        {
+          poolId: 'pancake-500',
+          kind: 'pancakev3',
+          venue: 'PancakeV3 WETH/USDC 0.05%',
+          tokenIn: USDC,
+          tokenOut: WETH,
+          tokenInSymbol: 'USDC',
+          tokenOutSymbol: 'WETH',
+          amountIn: (30_000n * 10n ** 6n).toString(),
+          amountOut: (10_050n * 10n ** 15n).toString(),
+          fee: 500,
+          router: BASE_ADDRESSES.pancakeV3Router,
+        },
+      ],
+    });
+
+    const plan = buildArbPlan({
+      opportunity: slipstreamToPancake,
+      baseToken,
+      quoteToken,
+      basePriceUsd: 3_000,
+      slippageBps: 30,
+      gasCostUsd: 0.1,
+    });
+
+    expect(plan).not.toBeNull();
+    expect(plan!.swaps[0]!.kind).toBe(SWAP_KIND.slipstream);
+    expect(plan!.swaps[0]!.router).toBe(BASE_ADDRESSES.slipstreamRouter);
+    expect(plan!.swaps[0]!.fee).toBe(100);
+    expect(plan!.swaps[1]!.kind).toBe(SWAP_KIND.uniswapV3);
+    expect(plan!.swaps[1]!.router).toBe(BASE_ADDRESSES.pancakeV3Router);
+    expect(plan!.swaps[1]!.fee).toBe(500);
+
+    const baseswapPlan = buildArbPlan({
+      opportunity: opportunity({
+        legs: [
+          {
+            ...opportunity().legs[0]!,
+            kind: 'baseswap',
+            router: BASE_ADDRESSES.baseswapV2Router,
+          },
+          opportunity().legs[1]!,
+        ],
+      }),
+      baseToken,
+      quoteToken,
+      basePriceUsd: 3_000,
+      slippageBps: 30,
+      gasCostUsd: 0.1,
+    });
+    expect(baseswapPlan).not.toBeNull();
+    expect(baseswapPlan!.swaps[0]!.kind).toBe(SWAP_KIND.uniswapV2);
+    expect(baseswapPlan!.swaps[0]!.router).toBe(BASE_ADDRESSES.baseswapV2Router);
+  });
+
+  it('rejects a Slipstream leg without a positive tickSpacing', () => {
+    const invalidSlipstream = opportunity({
+      legs: [
+        {
+          ...opportunity().legs[0]!,
+          kind: 'slipstream',
+          tickSpacing: 0,
+        },
+        opportunity().legs[1]!,
+      ],
+    });
+    const plan = buildArbPlan({
+      opportunity: invalidSlipstream,
+      baseToken,
+      quoteToken,
+      basePriceUsd: 3_000,
+      slippageBps: 30,
+      gasCostUsd: 0.1,
+    });
+    expect(plan).toBeNull();
+  });
 });
