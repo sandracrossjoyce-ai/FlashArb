@@ -174,6 +174,9 @@ export interface RouteBreakdownSnapshot {
   sellPoolId: string;
   buyVenue: string;
   sellVenue: string;
+  /** Optional full label for 3+-hop routes (e.g. leg1 → leg2 → leg3). */
+  routeLabel?: string;
+  hops?: number;
   provider: ProviderName;
   loanAmountUsd: number;
   spreadBps: number;

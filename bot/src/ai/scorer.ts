@@ -1,11 +1,11 @@
 import fs from 'node:fs';
-import path from 'node:path';
 import type {
   AiFeaturesV1,
   AiOpportunityScore,
   AiScorerMode,
 } from '@fla/shared';
 import type { BotConfig } from '../config';
+import { resolveWorkspaceFile } from '../env';
 import { logger } from '../logger';
 import { categoricalFeatureValues, numericFeatureValues } from './features';
 import {
@@ -25,7 +25,7 @@ export interface AiScorerStatus {
 }
 
 function loadModel(modelPath: string): AiModel {
-  const absolute = path.resolve(modelPath);
+  const absolute = resolveWorkspaceFile(modelPath);
   const raw = fs.readFileSync(absolute, 'utf8');
   return parseAiModel(JSON.parse(raw) as unknown);
 }

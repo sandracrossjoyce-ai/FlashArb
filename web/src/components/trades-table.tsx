@@ -6,24 +6,36 @@ interface TradesTableProps {
   now: number;
 }
 
+const TRADE_LABEL: Record<Trade['status'], string> = {
+  simulated: 'Practice OK',
+  submitted: 'Pending',
+  confirmed: 'Confirmed',
+  reverted: 'Reverted (Gas Only)',
+};
+
 export function TradesTable({ trades, now }: TradesTableProps) {
   return (
     <section className="panel table-panel">
       <div className="panel-head">
-        <h2>Trades</h2>
-        <span className="muted">latest {trades.length}</span>
+        <div>
+          <h2>Simulated &amp; Executed Trades</h2>
+          <span className="muted small">
+            Practice-mode simulations and live Base mainnet transactions
+          </span>
+        </div>
+        <span className="muted small">{trades.length} recorded</span>
       </div>
 
       <div className="table-scroll">
         <table>
           <thead>
             <tr>
-              <th>Time</th>
-              <th>Pair</th>
-              <th>Provider</th>
-              <th className="num">Loan</th>
+              <th>When</th>
+              <th>Market</th>
+              <th>Flash Loan</th>
+              <th className="num">Loan Size</th>
               <th className="num">Profit</th>
-              <th className="num">Gas</th>
+              <th className="num">Gas Fee</th>
               <th>Status</th>
             </tr>
           </thead>
@@ -31,24 +43,32 @@ export function TradesTable({ trades, now }: TradesTableProps) {
             {trades.length === 0 ? (
               <tr>
                 <td colSpan={7} className="empty">
-                  No executions recorded.
+                  <strong>No trades executed yet.</strong>
+                  <div className="muted small">
+                    Trades appear here automatically once a profitable opportunity passes all safety
+                    checks.
+                  </div>
                 </td>
               </tr>
             ) : (
               trades.map((trade) => (
                 <tr key={trade.id}>
                   <td className="nowrap muted">{timeAgo(trade.createdAt, now)}</td>
-                  <td>{trade.pair}</td>
+                  <td>
+                    <strong>{trade.pair}</strong>
+                  </td>
                   <td>
                     <span className={`pill provider-${trade.provider}`}>
                       {PROVIDER_LABELS[trade.provider]}
                     </span>
                   </td>
-                  <td className="num">{formatUsd(trade.loanAmountUsd)}</td>
-                  <td className={`num ${trade.profitUsd > 0 ? 'positive' : trade.profitUsd < 0 ? 'negative' : ''}`}>
-                    {formatUsd(trade.profitUsd)}
+                  <td className="num mono">{formatUsd(trade.loanAmountUsd)}</td>
+                  <td
+                    className={`num mono ${trade.profitUsd > 0 ? 'positive' : trade.profitUsd < 0 ? 'negative' : ''}`}
+                  >
+                    <strong>{formatUsd(trade.profitUsd)}</strong>
                   </td>
-                  <td className="num muted">{formatUsd(trade.gasCostUsd)}</td>
+                  <td className="num mono muted">{formatUsd(trade.gasCostUsd)}</td>
                   <td>
                     <span
                       className={`status ${
@@ -59,7 +79,7 @@ export function TradesTable({ trades, now }: TradesTableProps) {
                             : 'status-accent'
                       }`}
                     >
-                      {trade.status}
+                      {TRADE_LABEL[trade.status]}
                     </span>
                     {trade.txHash ? (
                       <a
@@ -68,7 +88,7 @@ export function TradesTable({ trades, now }: TradesTableProps) {
                         target="_blank"
                         rel="noreferrer"
                       >
-                        {shortHash(trade.txHash)}
+                        View tx {shortHash(trade.txHash)} ↗
                       </a>
                     ) : null}
                     {trade.error ? <div className="muted small reason">{trade.error}</div> : null}

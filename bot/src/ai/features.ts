@@ -119,13 +119,13 @@ function cyclical(value: number, period: number): [number, number] {
 export function buildAiFeatures(input: FeatureInput): AiFeaturesV1 {
   const { opportunity, baseToken } = input;
   const buyLeg = opportunity.legs[0]!;
-  const sellLeg = opportunity.legs[1]!;
+  const sellLeg = opportunity.legs[opportunity.legs.length - 1]!;
   const buyPool = poolById(input.pools, buyLeg.poolId);
   const sellPool = poolById(input.pools, sellLeg.poolId);
   const buy = poolFeatures(buyPool, buyLeg);
   const sell = poolFeatures(sellPool, sellLeg);
 
-  const routeKey = `${buyLeg.poolId}|${sellLeg.poolId}`;
+  const routeKey = opportunity.legs.map((leg) => leg.poolId).join('|');
   const loanAmountRaw = BigInt(opportunity.loanAmount);
   const loanAmountUsd = opportunity.loanAmountUsd;
   const flashFeeBps = PROVIDER_FEE_BPS[opportunity.provider];

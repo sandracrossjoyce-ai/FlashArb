@@ -43,6 +43,7 @@ import type { BotConfig } from './config';
 import { applySlippage, ceilDiv, priceFromSqrtPriceX96 } from './core/amm';
 import { buildArbPlan } from './core/planner';
 import { detectOpportunities, type BestSpreadObservation } from './core/detector';
+import { detectTriangularOpportunities } from './core/triangular';
 import type { PoolState } from './core/types';
 import {
   getTokenPriceUsd,
@@ -539,7 +540,6 @@ export class ArbEngine {
       const opportunities: Opportunity[] = [];
       const contextById = new Map<string, ScanContext>();
       const markets: PairSpreadSnapshot[] = [];
-      const poolSnapshots: PoolMarketSnapshot[] = [];
       const topRoutes: RouteBreakdownSnapshot[] = [];
 
       for (const context of contexts) {
@@ -616,26 +616,46 @@ export class ArbEngine {
           ...(flashLiquidityUsd ? { flashLiquidityUsd } : {}),
           updatedAt: now,
         });
+      }
 
-        for (const pool of context.pools) {
-          poolSnapshots.push({
-            id: pool.id,
-            pair: context.pair.label,
-            kind: pool.kind,
-            label: pool.label,
-            ...(pool.fee !== undefined ? { feeBps: pool.fee / 100 } : {}),
-            spotPriceUsd: this.impliedSpotPriceUsd(pool, context.base, context.quote),
-            active: isPoolActive(pool),
-            updatedAt: pool.updatedAt,
-          });
+      const wethContext = contexts.find(
+        (context) => context.base.symbol === 'WETH' && context.quote.symbol === 'USDC',
+      );
+      if (wethContext) {
+        const intermediates = contexts
+          .filter((context) => context.base.symbol !== 'WETH' && context.quote.symbol === 'USDC')
+          .map((context) => context.base);
+        const wethLiquidity = this.flashLiquidity.get(wethContext.base.address);
+        const triangular = await detectTriangularOpportunities({
+          weth: wethContext.base,
+          usdc: wethContext.quote,
+          intermediates,
+          pools: this.pools,
+          wethPriceUsd: wethContext.basePriceUsd,
+          maxLoanUsd: this.config.strategy.maxLoanUsd,
+          minProfitUsd: this.config.strategy.minProfitUsd,
+          gasCostUsd: this.config.strategy.gasCostUsd,
+          preferredProvider: this.config.strategy.preferredProvider,
+          ...(wethLiquidity ? { providerLiquidity: wethLiquidity } : {}),
+          blockNumber: block,
+          maxCandidates: this.config.ai.maxCandidates,
+          quoteFn,
+          onObservedRoutes: (triRoutes) => {
+            topRoutes.push(...triRoutes);
+          },
+        });
+        const triContext: ScanContext = { ...wethContext, pools: this.pools };
+        for (const opportunity of triangular) {
+          opportunities.push(opportunity);
+          contextById.set(opportunity.id, triContext);
         }
       }
 
       this.latestMarkets = markets;
-      this.latestPools = poolSnapshots;
+      this.latestPools = this.buildPoolSnapshots(this.pools);
       this.latestTopRoutes = topRoutes
         .sort((a, b) => b.netProfitUsd - a.netProfitUsd)
-        .slice(0, 8);
+        .slice(0, 10);
 
       opportunities.sort((a, b) => b.expectedProfitUsd - a.expectedProfitUsd);
 
@@ -909,42 +929,38 @@ export class ArbEngine {
     block: bigint,
   ): Promise<number | null> {
     const { opportunity } = pending;
-    const buyLeg = opportunity.legs[0];
-    const sellLeg = opportunity.legs[1];
-    if (!buyLeg || !sellLeg) return null;
+    const firstLeg = opportunity.legs[0];
+    if (!firstLeg || opportunity.legs.length < 2) return null;
 
     const baseToken = Object.values(this.config.tokens).find(
-      (token) => token.address.toLowerCase() === buyLeg.tokenIn.toLowerCase(),
+      (token) => token.address.toLowerCase() === firstLeg.tokenIn.toLowerCase(),
     );
     if (!baseToken) return null;
     const price = this.priceCache.get(baseToken.address.toLowerCase())?.price;
     if (price === undefined || price <= 0) return null;
 
-    const buyPool = this.pools.find((pool) => pool.id === buyLeg.poolId);
-    const sellPool = this.pools.find((pool) => pool.id === sellLeg.poolId);
-    if (!buyPool || !sellPool) return null;
-
     const loan = BigInt(opportunity.loanAmount);
-    const first = await quoteFn(buyPool, buyLeg.tokenIn, buyLeg.tokenOut, loan, block);
-    if (first <= 0n) return null;
-    const final = await quoteFn(sellPool, sellLeg.tokenIn, sellLeg.tokenOut, first, block);
-    if (final <= 0n) return null;
+    let current = loan;
+    for (const leg of opportunity.legs) {
+      const pool = this.pools.find((candidate) => candidate.id === leg.poolId);
+      if (!pool) return null;
+      current = await quoteFn(pool, leg.tokenIn, leg.tokenOut, current, block);
+      if (current <= 0n) return null;
+    }
 
     const premium = ceilDiv(
       loan * BigInt(PROVIDER_FEE_BPS[opportunity.provider]),
       10_000n,
     );
-    const netProfit = final - loan - premium;
+    const netProfit = current - loan - premium;
     return (Number(netProfit) / 10 ** baseToken.decimals) * price;
   }
 
   private recordExecutionFeedback(opportunity: Opportunity, result: ExecutionResult): void {
     const trade = result.trade;
-    const buyLeg = opportunity.legs[0];
-    const sellLeg = opportunity.legs[1];
-    if (!trade || !buyLeg || !sellLeg) return;
+    if (!trade || opportunity.legs.length < 2) return;
 
-    const routeKey = `${buyLeg.poolId}|${sellLeg.poolId}`;
+    const routeKey = opportunity.legs.map((leg) => leg.poolId).join('|');
     const realizedNetUsd = trade.profitUsd - trade.gasCostUsd;
     let outcome: RouteOutcomeKind | null = null;
 

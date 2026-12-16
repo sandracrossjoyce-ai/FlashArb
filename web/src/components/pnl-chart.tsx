@@ -41,8 +41,10 @@ export function PnlChart({ points, height = 180 }: PnlChartProps) {
   if (!geometry) {
     return (
       <div className="chart-empty" style={{ height }}>
-        <span>No settled trades yet.</span>
-        <span className="muted">PnL appears after the first confirmed or reverted execution.</span>
+        <strong>No completed trades yet</strong>
+        <span className="muted">
+          Your profit curve will appear here automatically after the first completed trade.
+        </span>
       </div>
     );
   }
@@ -54,7 +56,7 @@ export function PnlChart({ points, height = 180 }: PnlChartProps) {
     <div className="chart">
       <div className="chart-caption">
         <span className={positive ? 'positive' : 'negative'}>{formatUsd(last.pnl)}</span>
-        <span className="muted">cumulative net PnL</span>
+        <span className="muted">total net profit</span>
       </div>
       <svg
         viewBox={`0 0 ${WIDTH} ${height}`}

@@ -13,6 +13,7 @@ import type {
   Trade,
 } from '@fla/shared';
 import { logger } from '../logger';
+import { resolveRuntimeDir } from '../env';
 
 interface PersistedStore {
   opportunities: Opportunity[];
@@ -74,8 +75,7 @@ export class Store {
 
   constructor(
     mode: BotMode,
-    runtimeDirOrOptions: string | StoreOptions = process.env.RUNTIME_DIR ??
-      path.resolve(process.cwd(), 'runtime'),
+    runtimeDirOrOptions: string | StoreOptions = resolveRuntimeDir(),
   ) {
     const options =
       typeof runtimeDirOrOptions === 'string'
@@ -86,7 +86,7 @@ export class Store {
     this.databaseUrl = options.databaseUrl;
     this.redisUrl = options.redisUrl;
     this.file = path.join(
-      options.runtimeDir ?? process.env.RUNTIME_DIR ?? path.resolve(process.cwd(), 'runtime'),
+      options.runtimeDir ?? resolveRuntimeDir(),
       `store-${mode}.json`,
     );
 

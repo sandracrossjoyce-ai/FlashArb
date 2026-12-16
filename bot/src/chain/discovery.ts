@@ -45,6 +45,7 @@ async function readV3Pool(
   address: Address,
   blockNumber: bigint,
   config: BotConfig,
+  overridePairId?: string,
 ): Promise<PoolState | null> {
   try {
     const [token0, token1, fee, tickSpacing, slot0, liquidity] = await Promise.all([
@@ -88,7 +89,7 @@ async function readV3Pool(
 
     const token0Symbol = symbolFor(token0, config.tokens);
     const token1Symbol = symbolFor(token1, config.tokens);
-    const pairId = pairFor(token0, token1, config.tokens, config.pairs);
+    const pairId = overridePairId ?? pairFor(token0, token1, config.tokens, config.pairs);
 
     return {
       id: address.toLowerCase(),
@@ -119,6 +120,7 @@ async function readV2Pool(
   address: Address,
   blockNumber: bigint,
   config: BotConfig,
+  overridePairId?: string,
 ): Promise<PoolState | null> {
   try {
     const [token0, token1, reserves] = await Promise.all([
@@ -144,7 +146,7 @@ async function readV2Pool(
 
     const token0Symbol = symbolFor(token0, config.tokens);
     const token1Symbol = symbolFor(token1, config.tokens);
-    const pairId = pairFor(token0, token1, config.tokens, config.pairs);
+    const pairId = overridePairId ?? pairFor(token0, token1, config.tokens, config.pairs);
 
     return {
       id: address.toLowerCase(),
@@ -174,6 +176,7 @@ async function readAerodromePool(
   expectedStable: boolean,
   blockNumber: bigint,
   config: BotConfig,
+  overridePairId?: string,
 ): Promise<PoolState | null> {
   try {
     const [token0, token1, stable, reserves] = await Promise.all([
@@ -222,7 +225,7 @@ async function readAerodromePool(
 
     const token0Symbol = symbolFor(token0, config.tokens);
     const token1Symbol = symbolFor(token1, config.tokens);
-    const pairId = pairFor(token0, token1, config.tokens, config.pairs);
+    const pairId = overridePairId ?? pairFor(token0, token1, config.tokens, config.pairs);
 
     return {
       id: address.toLowerCase(),
@@ -251,10 +254,15 @@ async function readAerodromePool(
 interface DiscoveredTarget {
   kind: PoolKind;
   address: Address;
+  pairId?: string;
   stable?: boolean;
 }
 
-/** Discover Uniswap V3, Sushi V2, and Aerodrome pools for every configured pair. */
+/**
+ * Discover Uniswap V3, Sushi V2, and Aerodrome pools for every configured pair,
+ * plus `base/WETH` bridge pools for 3-hop triangular arbitrage whenever
+ * `weth-usdc` is configured alongside other tokens.
+ */
 export async function discoverPools(
   client: BotPublicClient,
   config: BotConfig,
@@ -262,22 +270,31 @@ export async function discoverPools(
 ): Promise<PoolState[]> {
   const discovered = new Map<string, DiscoveredTarget>();
 
-  const register = (kind: PoolKind, address: Address, stable?: boolean): void => {
+  const register = (
+    kind: PoolKind,
+    address: Address,
+    pairId?: string,
+    stable?: boolean,
+  ): void => {
     if (address === ZERO_ADDRESS) return;
     const key = address.toLowerCase();
     if (!discovered.has(key)) {
-      discovered.set(key, { kind, address, ...(stable !== undefined ? { stable } : {}) });
+      discovered.set(key, {
+        kind,
+        address,
+        ...(pairId ? { pairId } : {}),
+        ...(stable !== undefined ? { stable } : {}),
+      });
     }
   };
 
-  for (const pair of config.pairs) {
-    const base = config.tokens[pair.base];
-    const quote = config.tokens[pair.quote];
-    if (!base || !quote) continue;
-
-    const feeTiers =
-      pair.univ3FeeTiers.length > 0 ? pair.univ3FeeTiers : config.strategy.feeTiers;
-
+  const discoverPairVenues = async (
+    tokenA: Address,
+    tokenB: Address,
+    pairId: string,
+    feeTiers: number[],
+    includeAeroStable: boolean,
+  ): Promise<void> => {
     await Promise.all([
       ...feeTiers.map(async (fee) => {
         try {
@@ -285,10 +302,10 @@ export async function discoverPools(
             address: BASE_ADDRESSES.uniswapV3Factory,
             abi: uniswapV3FactoryAbi,
             functionName: 'getPool',
-            args: [base.address, quote.address, fee],
+            args: [tokenA, tokenB, fee],
             blockNumber,
           });
-          register('univ3', pool);
+          register('univ3', pool, pairId);
         } catch {
           // A missing fee tier should not stop discovery of the others.
         }
@@ -299,38 +316,69 @@ export async function discoverPools(
             address: BASE_ADDRESSES.sushiV2Factory,
             abi: uniswapV2FactoryAbi,
             functionName: 'getPair',
-            args: [base.address, quote.address],
+            args: [tokenA, tokenB],
             blockNumber,
           });
-          register('univ2', pool);
+          register('univ2', pool, pairId);
         } catch {
           // Ignore unavailable Sushi V2 pair.
         }
       })(),
-      ...(pair.stable ? [false, true] : [false]).map(async (stable) => {
+      ...(includeAeroStable ? [false, true] : [false]).map(async (stable) => {
         try {
           const pool = await client.readContract({
             address: BASE_ADDRESSES.aerodromeFactory,
             abi: aerodromeFactoryAbi,
             functionName: 'getPool',
-            args: [base.address, quote.address, stable],
+            args: [tokenA, tokenB, stable],
             blockNumber,
           });
-          register('aerodrome', pool, stable);
+          register('aerodrome', pool, pairId, stable);
         } catch {
           // Ignore unavailable Aerodrome pool.
         }
       }),
     ]);
+  };
+
+  for (const pair of config.pairs) {
+    const base = config.tokens[pair.base];
+    const quote = config.tokens[pair.quote];
+    if (!base || !quote) continue;
+
+    const feeTiers =
+      pair.univ3FeeTiers.length > 0 ? pair.univ3FeeTiers : config.strategy.feeTiers;
+    await discoverPairVenues(base.address, quote.address, pair.id, feeTiers, Boolean(pair.stable));
+  }
+
+  // Discover `Token/WETH` bridge pools for 3-hop triangular arbitrage (WETH ↔ Token ↔ USDC).
+  const hasWethUsdc = config.pairs.some(
+    (pair) => pair.base === 'WETH' && pair.quote === 'USDC',
+  );
+  const weth = config.tokens.WETH;
+  if (hasWethUsdc && weth) {
+    const bridgeFeeTiers = [100, 500, 3_000];
+    for (const pair of config.pairs) {
+      if (pair.base === 'WETH' || pair.quote !== 'USDC') continue;
+      const mid = config.tokens[pair.base];
+      if (!mid) continue;
+      await discoverPairVenues(
+        mid.address,
+        weth.address,
+        `${pair.base.toLowerCase()}-weth`,
+        bridgeFeeTiers,
+        false,
+      );
+    }
   }
 
   const pools = await Promise.all(
     [...discovered.values()].map((target) => {
       if (target.kind === 'univ3') {
-        return readV3Pool(client, target.address, blockNumber, config);
+        return readV3Pool(client, target.address, blockNumber, config, target.pairId);
       }
       if (target.kind === 'univ2') {
-        return readV2Pool(client, target.address, blockNumber, config);
+        return readV2Pool(client, target.address, blockNumber, config, target.pairId);
       }
       return readAerodromePool(
         client,
@@ -338,6 +386,7 @@ export async function discoverPools(
         target.stable ?? false,
         blockNumber,
         config,
+        target.pairId,
       );
     }),
   );

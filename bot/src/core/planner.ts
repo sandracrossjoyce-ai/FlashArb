@@ -84,31 +84,42 @@ function toSwapCall(
 }
 
 /**
- * Convert a detected opportunity into the exact calldata shape the executor
- * expects. Returns null if the route cannot satisfy the on-chain profit gate.
+ * Convert a detected opportunity (2-leg direct or 3+-leg triangular) into the
+ * exact calldata shape the executor expects. Returns null if the route cannot
+ * satisfy the on-chain profit gate.
  */
 export function buildArbPlan(input: PlanInput): ArbParams | null {
-  const { opportunity, baseToken, quoteToken } = input;
-  if (opportunity.legs.length < 2) return null;
+  const { opportunity, baseToken } = input;
+  const { legs } = opportunity;
+  if (legs.length < 2) return null;
 
-  const buyLeg = opportunity.legs[0];
-  const sellLeg = opportunity.legs[1];
-  if (!buyLeg || !sellLeg) return null;
-
+  const firstLeg = legs[0]!;
+  const lastLeg = legs[legs.length - 1]!;
   if (
-    !sameAddress(buyLeg.tokenIn, baseToken.address) ||
-    !sameAddress(buyLeg.tokenOut, quoteToken.address) ||
-    !sameAddress(sellLeg.tokenIn, quoteToken.address) ||
-    !sameAddress(sellLeg.tokenOut, baseToken.address)
+    !sameAddress(firstLeg.tokenIn, baseToken.address) ||
+    !sameAddress(lastLeg.tokenOut, baseToken.address)
   ) {
+    return null;
+  }
+
+  for (let i = 0; i < legs.length - 1; i++) {
+    if (!sameAddress(legs[i]!.tokenOut, legs[i + 1]!.tokenIn)) {
+      return null;
+    }
+  }
+
+  // For standard 2-leg routes, still ensure the intermediate token matches `quoteToken`.
+  if (legs.length === 2 && !sameAddress(firstLeg.tokenOut, input.quoteToken.address)) {
     return null;
   }
 
   const loan = BigInt(opportunity.loanAmount);
   if (loan <= 0n) return null;
 
-  const minOutFirst = applySlippage(BigInt(buyLeg.amountOut), input.slippageBps);
-  const minOutFinal = applySlippage(BigInt(sellLeg.amountOut), input.slippageBps);
+  const minOuts = legs.map((leg) =>
+    applySlippage(BigInt(leg.amountOut), input.slippageBps),
+  );
+  const minOutFinal = minOuts[minOuts.length - 1]!;
 
   const feeBps = BigInt(PROVIDER_FEE_BPS[opportunity.provider]);
   const owed = loan + ceilDiv(loan * feeBps, 10_000n);
@@ -123,8 +134,8 @@ export function buildArbPlan(input: PlanInput): ArbParams | null {
         )
       : 0n;
 
-  // Worst-case output allowed by the two slippage checks, minus repayment and
-  // an estimated gas buffer. This is the number enforced on-chain.
+  // Worst-case output allowed by the slippage checks, minus repayment and an
+  // estimated gas buffer. This is the number enforced on-chain.
   const minProfit = minOutFinal - owed - gasBufferRaw;
   if (minProfit <= 0n) return null;
 
@@ -132,23 +143,19 @@ export function buildArbPlan(input: PlanInput): ArbParams | null {
     Math.floor((input.nowMs ?? Date.now()) / 1000) + (input.deadlineSeconds ?? 90),
   );
 
-  const firstSwap = toSwapCall(
-    buyLeg,
-    baseToken.address,
-    quoteToken.address,
-    minOutFirst,
-    input.router,
-  );
-  const secondSwap = toSwapCall(
-    sellLeg,
-    quoteToken.address,
-    baseToken.address,
-    minOutFinal,
-    input.router,
-  );
-  if (!firstSwap || !secondSwap) return null;
-
-  const swaps: SwapCall[] = [firstSwap, secondSwap];
+  const swaps: SwapCall[] = [];
+  for (let i = 0; i < legs.length; i++) {
+    const leg = legs[i]!;
+    const swap = toSwapCall(
+      leg,
+      leg.tokenIn,
+      leg.tokenOut,
+      minOuts[i]!,
+      input.router,
+    );
+    if (!swap) return null;
+    swaps.push(swap);
+  }
 
   return {
     provider: PROVIDER_INDEX[opportunity.provider],

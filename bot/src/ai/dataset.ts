@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AiFeaturesV1, AiLabelsV1, BotMode } from '@fla/shared';
+import { resolveRuntimeDir } from '../env';
 
 const MAX_LOGGED_IDS = 20_000;
 
@@ -21,7 +22,7 @@ export class AiDataset {
 
   constructor(
     mode: BotMode,
-    runtimeDir = process.env.RUNTIME_DIR ?? path.resolve(process.cwd(), 'runtime'),
+    runtimeDir = resolveRuntimeDir(),
     private readonly onError?: (error: unknown) => void,
   ) {
     const directory = path.join(runtimeDir, 'ai');
