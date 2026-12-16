@@ -9,7 +9,7 @@ A Base-first flash-loan arbitrage monorepo: a Foundry atomic executor contract, 
 | Check | Result |
 | --- | --- |
 | `forge test` | 23 passing (including Slipstream CL; plus optional live Base fork suite gated by `RUN_FORK_TESTS=true`) |
-| `npm test` | 102 passing (18 Vitest suites) |
+| `npm test` | 105 passing (19 Vitest suites) |
 | `npm run typecheck` | clean (`@fla/bot` + `@fla/web`) |
 | `npm run build` | clean (`tsup` + `next build`) |
 | Base address bytecode | 34/34 verified on Base mainnet |
@@ -27,7 +27,7 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 | --- | --- | --- |
 | `contracts/` | Solidity 0.8.28, Foundry, OpenZeppelin 5 | Atomic executor for Aave V3, Morpho Blue, and Balancer V2 flash loans, with typed Uniswap V3, Aerodrome Slipstream CL, PancakeSwap V3, Aerodrome V2, SushiSwap V2, and BaseSwap V2 swaps |
 | `bot/` | TypeScript, viem, Fastify, pino, pg, redis, Vitest | Multi-DEX pool discovery, local V3/V2 quoting, 2-hop & 3-hop triangular detection, liquidity-aware flash-loan routing, planning, simulation/execution, risk control, Telegram alerts, dashboard API |
-| `web/` | Next.js 15, React 19, wagmi v2, RainbowKit | Read-only 4-tab dashboard: Overview, Markets & Pools, live Profit Calculator, and Activity Log, with wallet connect and custom Flash Arb favicons |
+| `web/` | Next.js 15, React 19, wagmi v2, RainbowKit | Read-only 5-tab dashboard: Overview, Markets & Pools, Aave V3 Liquidations, live Profit Calculator, and Activity Log, with wallet connect and custom Flash Arb favicons |
 | `shared/` | TypeScript | Domain types, Base mainnet addresses, ABIs, fee constants, formatting |
 | `ai/` | Python, scikit-learn | Offline trainer for the optional opportunity-persistence scorer (logistic regression & GBDT) |
 | `infra/` | Docker | Container builds and a compose stack for `bot` + `web` + `postgres` + `redis` |
@@ -38,6 +38,7 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 - **Automatic liquidity-aware flash-loan routing.** `FlashLiquidityTracker` reads live Balancer V2 Vault (0% fee), Morpho Blue (0% fee), and Aave V3 `aToken` (0.05% fee) balances in a single batched multicall and automatically selects the lowest-fee provider with enough liquidity for each trade size.
 - **Local quotes first & RPC-budget friendly.** Runs exact Uniswap V3 tick-window math, SushiSwap V2 constant-product math, and Aerodrome V2 volatile math in-process, with optional `LOCAL_QUOTES_ONLY=true`, `SCAN_MIN_INTERVAL_MS`, WebSocket `newHeads` header reuse, and quote memoization to stay comfortably within free-tier RPC limits.
 - **On-chain profit gate & push/pull settlement.** `FlashArbExecutor` enforces non-zero `minAmountOut` on every leg, settles Balancer V2 via push (`safeTransfer`) and Aave V3 / Morpho Blue via exact approval, and reverts the entire atomic transaction if net profit does not clear `minProfit`.
+- **Base Aave V3 liquidation monitor.** Discovers active Base Aave V3 borrowers from `Borrow` events, batches `getUserAccountData` health-factor checks via Multicall3 every 30s, highlights at-risk (`HF < 1.15`) and liquidatable (`HF < 1.00`) accounts in the **Liquidations** tab with estimated 5% bonuses, and sends Telegram alerts on liquidatable hits.
 - **No custody.** The keeper can execute pre-validated plans but cannot withdraw funds. Profit is auto-swept to `profitRecipient`. The owner can pause, rotate the keeper, and manage the router allowlist.
 - **Live by default, paper optional.** `live` broadcasts real transactions and requires `CONFIRM_LIVE=YES` plus a funded keeper key. `paper` reads real Base state and simulates the exact `execute` call via `eth_call`; there is no synthetic demo dataset in the bot.
 
@@ -278,6 +279,7 @@ The bot exposes a small local API. The Next.js dashboard proxies `/api/dashboard
 | `/api/status` | GET | none | Bot status only |
 | `/api/opportunities` | GET | none | Recent opportunities |
 | `/api/trades` | GET | none | Recent trades |
+| `/api/liquidations` | GET | none | Live Base Aave V3 borrower health-factor watchlist & liquidation bonuses |
 | `/api/simulate-quote` | POST | none | Live profit/fee breakdown for a chosen route and loan size (Profit Calculator) |
 | `/api/control/pause` | POST | localhost or `X-Admin-Token` | Pause execution |
 | `/api/control/resume` | POST | localhost or `X-Admin-Token` | Resume execution |

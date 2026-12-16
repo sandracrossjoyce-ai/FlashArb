@@ -1132,3 +1132,34 @@ th.num {
     font-size: 22px;
   }
 }
+
+.liq-explainer p {
+  margin: 6px 0 0;
+  line-height: 1.55;
+}
+
+.warning-text {
+  color: var(--warning);
+}
+
+.pill.liq-hot {
+  background: rgba(126, 242, 157, 0.16);
+  border-color: rgba(126, 242, 157, 0.5);
+  color: var(--positive);
+  font-weight: 700;
+}
+
+.pill.liq-warn {
+  background: rgba(255, 209, 102, 0.14);
+  border-color: rgba(255, 209, 102, 0.42);
+  color: var(--warning);
+}
+
+.pill.liq-safe {
+  color: var(--muted);
+}
+
+.tab-count-hot {
+  background: rgba(126, 242, 157, 0.22);
+  color: var(--positive);
+}

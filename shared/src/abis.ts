@@ -473,6 +473,33 @@ export const aavePoolAbi = [
       },
     ],
   },
+  {
+    type: 'function',
+    name: 'getUserAccountData',
+    stateMutability: 'view',
+    inputs: [{ name: 'user', type: 'address' }],
+    outputs: [
+      { name: 'totalCollateralBase', type: 'uint256' },
+      { name: 'totalDebtBase', type: 'uint256' },
+      { name: 'availableBorrowsBase', type: 'uint256' },
+      { name: 'currentLiquidationThreshold', type: 'uint256' },
+      { name: 'ltv', type: 'uint256' },
+      { name: 'healthFactor', type: 'uint256' },
+    ],
+  },
+  {
+    type: 'event',
+    name: 'Borrow',
+    inputs: [
+      { name: 'reserve', type: 'address', indexed: true },
+      { name: 'user', type: 'address', indexed: false },
+      { name: 'onBehalfOf', type: 'address', indexed: true },
+      { name: 'amount', type: 'uint256', indexed: false },
+      { name: 'interestRateMode', type: 'uint8', indexed: false },
+      { name: 'borrowRate', type: 'uint256', indexed: false },
+      { name: 'referralCode', type: 'uint16', indexed: true },
+    ],
+  },
 ] as const;
 
 export const slipstreamFactoryAbi = [

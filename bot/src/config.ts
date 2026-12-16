@@ -46,6 +46,12 @@ export interface BotConfig {
     persistenceSample: number;
     maxCandidates: number;
   };
+  liquidations: {
+    enabled: boolean;
+    pollIntervalMs: number;
+    logsRpcUrl?: string;
+    minAlertBonusUsd: number;
+  };
   executor?: Address;
   privateKey?: Hex;
   profitRecipient?: Address;
@@ -239,6 +245,13 @@ export function loadConfig(): BotConfig {
       featureLog: bool('AI_FEATURE_LOG', true),
       persistenceSample: aiPersistenceSample,
       maxCandidates: aiMaxCandidates,
+    },
+    liquidations: {
+      enabled: bool('LIQUIDATION_MONITOR', true),
+      pollIntervalMs: Math.max(5_000, int('LIQUIDATION_POLL_MS', 30_000)),
+      logsRpcUrl:
+        env('LIQUIDATION_LOGS_RPC_URL') ?? 'https://base-rpc.publicnode.com',
+      minAlertBonusUsd: Math.max(0, num('LIQUIDATION_ALERT_MIN_USD', 5)),
     },
     executor,
     privateKey: privateKeyValue,

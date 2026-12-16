@@ -37,6 +37,8 @@ export class ApiServer {
       return { items: dashboard.trades };
     });
 
+    this.app.get('/api/liquidations', async () => this.engine.getLiquidations());
+
     this.app.post('/api/simulate-quote', async (request, reply) => {
       const body = request.body as Partial<SimulateQuoteRequest> | null;
       if (

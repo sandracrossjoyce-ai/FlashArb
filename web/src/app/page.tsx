@@ -6,6 +6,7 @@ import { formatUsd } from '@fla/shared';
 import { useDashboard } from '@/lib/use-dashboard';
 import { HeroBanner } from '@/components/hero-banner';
 import { HowItWorks } from '@/components/how-it-works';
+import { LiquidationsPanel } from '@/components/liquidations-panel';
 import { MarketsExplorer, TopRoutesCard } from '@/components/market-panel';
 import { OpportunitiesTable } from '@/components/opportunities-table';
 import { PnlChart } from '@/components/pnl-chart';
@@ -15,7 +16,7 @@ import { StatusPanel } from '@/components/status-panel';
 import { TradesTable } from '@/components/trades-table';
 import { WalletBar } from '@/components/wallet-bar';
 
-type DashboardTab = 'overview' | 'markets' | 'calculator' | 'activity';
+type DashboardTab = 'overview' | 'markets' | 'liquidations' | 'calculator' | 'activity';
 
 export default function Page() {
   const { data, isLoading, error } = useDashboard();
@@ -29,6 +30,11 @@ export default function Page() {
   const bestRoute = topRoutes[0];
   const markets = data?.markets ?? [];
   const pools = data?.pools ?? [];
+  const liquidations = data?.liquidations;
+  const liqBadgeCount =
+    (liquidations?.liquidatableCount ?? 0) > 0
+      ? liquidations!.liquidatableCount
+      : (liquidations?.atRiskCount ?? 0);
   const activityCount = (data?.opportunities.length ?? 0) + (data?.trades.length ?? 0);
 
   const handleTestRoute = (route: RouteBreakdownSnapshot): void => {
@@ -106,6 +112,16 @@ export default function Page() {
             >
               Markets &amp; Pools
               <span className="tab-count">{pools.length}</span>
+            </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === 'liquidations' ? 'active' : ''}`}
+              onClick={() => setActiveTab('liquidations')}
+            >
+              Liquidations
+              <span className={`tab-count ${(liquidations?.liquidatableCount ?? 0) > 0 ? 'tab-count-hot' : ''}`}>
+                {liqBadgeCount}
+              </span>
             </button>
             <button
               type="button"
@@ -201,6 +217,10 @@ export default function Page() {
               now={now}
               onInspectPair={handleInspectPair}
             />
+          ) : null}
+
+          {activeTab === 'liquidations' ? (
+            <LiquidationsPanel data={liquidations} now={now} />
           ) : null}
 
           {activeTab === 'calculator' ? (

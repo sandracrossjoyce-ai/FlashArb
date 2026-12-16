@@ -225,6 +225,36 @@ export interface SimulateQuoteResponse {
   note?: string;
 }
 
+export type LiquidationStatus = 'liquidatable' | 'at_risk' | 'watch';
+
+export interface LiquidationCandidate {
+  borrower: Address;
+  protocol: 'Aave V3';
+  totalCollateralUsd: number;
+  totalDebtUsd: number;
+  liquidationThresholdPct: number;
+  healthFactor: number;
+  bufferPct: number;
+  status: LiquidationStatus;
+  maxCloseableDebtUsd: number;
+  estBonusUsd: number;
+  updatedAt: number;
+}
+
+export interface LiquidationMonitorSnapshot {
+  enabled: boolean;
+  protocol: 'Aave V3';
+  trackedBorrowers: number;
+  liquidatableCount: number;
+  atRiskCount: number;
+  totalDebtMonitoredUsd: number;
+  totalPotentialBonusUsd: number;
+  candidates: LiquidationCandidate[];
+  lastUpdatedAt: number;
+  lastBlock?: string;
+  lastError?: string;
+}
+
 export interface DashboardData {
   status: BotStatus;
   stats: Stats;
@@ -234,6 +264,7 @@ export interface DashboardData {
   markets?: PairSpreadSnapshot[];
   pools?: PoolMarketSnapshot[];
   topRoutes?: RouteBreakdownSnapshot[];
+  liquidations?: LiquidationMonitorSnapshot;
   generatedAt: number;
 }
 

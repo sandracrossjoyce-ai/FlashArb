@@ -9,6 +9,7 @@ import {
   type ArbParams,
   type BotStatus,
   type DashboardData,
+  type LiquidationMonitorSnapshot,
   type Opportunity,
   type PairSpreadSnapshot,
   type PairTarget,
@@ -37,6 +38,7 @@ import {
 } from './chain/client';
 import { discoverPools, refreshPools } from './chain/discovery';
 import { FlashLiquidityTracker, selectFlashProvider } from './chain/liquidity';
+import { AaveLiquidationMonitor } from './liquidations/aave';
 import { refreshTicks } from './chain/ticks';
 import { ApiServer } from './api/server';
 import type { BotConfig } from './config';
@@ -98,6 +100,7 @@ export class ArbEngine {
   private readonly aiDataset?: AiDataset;
   private readonly persistence = new PersistenceTracker();
   private readonly flashLiquidity = new FlashLiquidityTracker();
+  private readonly liquidations: AaveLiquidationMonitor;
   private latestMarkets: PairSpreadSnapshot[] = [];
   private latestPools: PoolMarketSnapshot[] = [];
   private latestTopRoutes: RouteBreakdownSnapshot[] = [];
@@ -115,6 +118,31 @@ export class ArbEngine {
         logger.warn({ error: errorMessage(error) }, 'AI dataset write failed');
       });
     }
+    this.liquidations = new AaveLiquidationMonitor({
+      enabled: config.liquidations.enabled,
+      pollIntervalMs: config.liquidations.pollIntervalMs,
+      logsRpcUrl: config.liquidations.logsRpcUrl,
+      minAlertBonusUsd: config.liquidations.minAlertBonusUsd,
+      onLiquidatable: (candidate) => {
+        logger.info(
+          {
+            borrower: candidate.borrower,
+            healthFactor: candidate.healthFactor.toFixed(4),
+            debtUsd: formatUsd(candidate.totalDebtUsd),
+            estBonusUsd: formatUsd(candidate.estBonusUsd),
+          },
+          'Aave V3 liquidatable account detected',
+        );
+        void this.notifier.send(
+          `Aave V3 Liquidation Alert (Base)\n` +
+            `Borrower: ${candidate.borrower}\n` +
+            `Health Factor: ${candidate.healthFactor.toFixed(4)}\n` +
+            `Debt: ${formatUsd(candidate.totalDebtUsd)} · Collateral: ${formatUsd(candidate.totalCollateralUsd)}\n` +
+            `Est. 5% Bonus: ${formatUsd(candidate.estBonusUsd)}`,
+        );
+      },
+      onLog: (message, meta) => logger.warn({ ...meta }, message),
+    });
   }
 
   async start(): Promise<void> {
@@ -232,6 +260,10 @@ export class ArbEngine {
     };
   }
 
+  getLiquidations(): LiquidationMonitorSnapshot {
+    return this.liquidations.getSnapshot();
+  }
+
   async getDashboard(): Promise<DashboardData> {
     const base = await this.store.snapshotAsync(this.getStatus());
     return {
@@ -239,6 +271,7 @@ export class ArbEngine {
       markets: this.latestMarkets,
       pools: this.latestPools,
       topRoutes: this.latestTopRoutes,
+      liquidations: this.liquidations.getSnapshot(),
     };
   }
 
@@ -523,6 +556,10 @@ export class ArbEngine {
       const baseFeeGwei =
         typeof baseFeeRaw === 'bigint' ? Number(baseFeeRaw) / 1e9 : null;
       this.lastBlock = block;
+
+      // Refresh Aave V3 liquidation monitor asynchronously on its own cadence
+      // so DEX block scans are never delayed.
+      void this.liquidations.maybeRefresh(publicClient, block);
 
       await refreshTicks(publicClient, this.pools, block);
 

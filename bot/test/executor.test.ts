@@ -50,6 +50,11 @@ function makeConfig(): BotConfig {
       persistenceSample: 0,
       maxCandidates: 10,
     },
+    liquidations: {
+      enabled: false,
+      pollIntervalMs: 30_000,
+      minAlertBonusUsd: 5,
+    },
     executor: '0x000000000000000000000000000000000000dead' as Address,
     addresses: BASE_ADDRESSES,
     tokens: BASE_TOKENS,
