@@ -62,7 +62,7 @@ services:
     environment:
       BOT_API_URL: http://bot:8787
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${WEB_HOST_PORT:-3000}:3000"
     depends_on:
       - bot
     restart: unless-stopped

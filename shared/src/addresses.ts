@@ -26,6 +26,13 @@ export const BASE_ADDRESSES = {
   wstEth: '0xc1CBa3fCea344f92D9239c08C0568f6F2F0ee452',
   weEth: '0x04C0599Ae5A44757c0af6F9eC3b93da8976c150A',
   eurc: '0x60a3E35Cc302bFA44Cb288Bc5a4F316Fdb1adb42',
+  virtual: '0x0b3e328455c4059EEb9e3f84b5543F74E24e7E1b',
+  brett: '0x532f27101965dd16442E59d40670FaF5eBB142E4',
+  degen: '0x4ed4E862860beD51a9570b96d89aF5E1B0Efefed',
+  toshi: '0xAC1Bd2486aAf3B5C0fc3Fd868558b082a531B2B4',
+  well: '0xA88594D404727625A9437C3f886C7643872296AE',
+  morphoToken: '0xBAa5CC21fd487B8Fcc2F632f3F4E8D37262a0842',
+  link: '0x88Fb150BDc53A65fe94Dea0c9BA0a6dAf8C6e196',
   aavePool: '0xA238Dd80C259a72e81d7e4664a9801593F98d1c5',
   morpho: '0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb',
   balancerVault: '0xBA12222222228d8Ba445958a75a0704d566BF2C8',
@@ -80,14 +87,50 @@ export const BASE_TOKENS = {
     symbol: 'EURC',
     decimals: 6,
   },
+  VIRTUAL: {
+    address: BASE_ADDRESSES.virtual,
+    symbol: 'VIRTUAL',
+    decimals: 18,
+  },
+  BRETT: {
+    address: BASE_ADDRESSES.brett,
+    symbol: 'BRETT',
+    decimals: 18,
+  },
+  DEGEN: {
+    address: BASE_ADDRESSES.degen,
+    symbol: 'DEGEN',
+    decimals: 18,
+  },
+  TOSHI: {
+    address: BASE_ADDRESSES.toshi,
+    symbol: 'TOSHI',
+    decimals: 18,
+  },
+  WELL: {
+    address: BASE_ADDRESSES.well,
+    symbol: 'WELL',
+    decimals: 18,
+  },
+  MORPHO: {
+    address: BASE_ADDRESSES.morphoToken,
+    symbol: 'MORPHO',
+    decimals: 18,
+  },
+  LINK: {
+    address: BASE_ADDRESSES.link,
+    symbol: 'LINK',
+    decimals: 18,
+  },
 } as const satisfies Record<string, TokenInfo>;
 
 export type BaseTokenSymbol = keyof typeof BASE_TOKENS;
 
 /**
- * A tradable pair. `base` is the borrowed asset; `quote` is the USD leg used
- * for sizing and profit accounting. Add pairs here, then select them with the
- * bot's PAIRS env var (comma-separated ids).
+ * A tradable pair. `base` is the borrowed flash-loan asset; `quote` is the
+ * counter-asset traded on Leg 1 and sold back to `base` on Leg 2.
+ * High-volatility Base tokens use `base: 'WETH'` so every trade borrows deep
+ * 0%-fee WETH liquidity on Morpho Blue / Balancer V2 and earns pure WETH profit.
  */
 export interface PairTarget {
   id: string;
@@ -155,6 +198,70 @@ export const EURC_USDC_PAIR: PairTarget = {
   univ3FeeTiers: [100, 500, 3000, 10000],
 };
 
+export const WETH_VIRTUAL_PAIR: PairTarget = {
+  id: 'weth-virtual',
+  label: 'WETH/VIRTUAL',
+  base: 'WETH',
+  quote: 'VIRTUAL',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const WETH_BRETT_PAIR: PairTarget = {
+  id: 'weth-brett',
+  label: 'WETH/BRETT',
+  base: 'WETH',
+  quote: 'BRETT',
+  univ3FeeTiers: [500, 3000, 10000],
+};
+
+export const WETH_DEGEN_PAIR: PairTarget = {
+  id: 'weth-degen',
+  label: 'WETH/DEGEN',
+  base: 'WETH',
+  quote: 'DEGEN',
+  univ3FeeTiers: [100, 500, 3000, 10000],
+};
+
+export const WETH_TOSHI_PAIR: PairTarget = {
+  id: 'weth-toshi',
+  label: 'WETH/TOSHI',
+  base: 'WETH',
+  quote: 'TOSHI',
+  univ3FeeTiers: [3000, 10000],
+};
+
+export const WETH_AERO_PAIR: PairTarget = {
+  id: 'weth-aero',
+  label: 'WETH/AERO',
+  base: 'WETH',
+  quote: 'AERO',
+  univ3FeeTiers: [100, 3000, 10000],
+};
+
+export const WETH_WELL_PAIR: PairTarget = {
+  id: 'weth-well',
+  label: 'WETH/WELL',
+  base: 'WETH',
+  quote: 'WELL',
+  univ3FeeTiers: [10000],
+};
+
+export const WETH_MORPHO_PAIR: PairTarget = {
+  id: 'weth-morpho',
+  label: 'WETH/MORPHO',
+  base: 'WETH',
+  quote: 'MORPHO',
+  univ3FeeTiers: [100, 3000, 10000],
+};
+
+export const WETH_LINK_PAIR: PairTarget = {
+  id: 'weth-link',
+  label: 'WETH/LINK',
+  base: 'WETH',
+  quote: 'LINK',
+  univ3FeeTiers: [3000, 10000],
+};
+
 export const POOL_TARGETS: PairTarget[] = [
   WETH_USDC_PAIR,
   CBBTC_USDC_PAIR,
@@ -163,6 +270,14 @@ export const POOL_TARGETS: PairTarget[] = [
   WSTETH_USDC_PAIR,
   WEETH_USDC_PAIR,
   EURC_USDC_PAIR,
+  WETH_VIRTUAL_PAIR,
+  WETH_BRETT_PAIR,
+  WETH_DEGEN_PAIR,
+  WETH_TOSHI_PAIR,
+  WETH_AERO_PAIR,
+  WETH_WELL_PAIR,
+  WETH_MORPHO_PAIR,
+  WETH_LINK_PAIR,
 ];
 
 export const DEFAULT_PAIR_ID = WETH_USDC_PAIR.id;

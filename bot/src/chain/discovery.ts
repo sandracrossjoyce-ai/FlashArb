@@ -351,24 +351,38 @@ export async function discoverPools(
     await discoverPairVenues(base.address, quote.address, pair.id, feeTiers, Boolean(pair.stable));
   }
 
-  // Discover `Token/WETH` bridge pools for 3-hop triangular arbitrage (WETH ↔ Token ↔ USDC).
+  // Discover bridge pools for 3-hop triangular arbitrage (WETH ↔ Token ↔ USDC):
+  // - `Token/WETH` bridges for `Token/USDC` pairs
+  // - `Token/USDC` bridges for `WETH/Token` pairs
   const hasWethUsdc = config.pairs.some(
     (pair) => pair.base === 'WETH' && pair.quote === 'USDC',
   );
   const weth = config.tokens.WETH;
-  if (hasWethUsdc && weth) {
-    const bridgeFeeTiers = [100, 500, 3_000];
+  const usdc = config.tokens.USDC;
+  if (hasWethUsdc && weth && usdc) {
+    const bridgeFeeTiers = [100, 500, 3_000, 10_000];
     for (const pair of config.pairs) {
-      if (pair.base === 'WETH' || pair.quote !== 'USDC') continue;
-      const mid = config.tokens[pair.base];
-      if (!mid) continue;
-      await discoverPairVenues(
-        mid.address,
-        weth.address,
-        `${pair.base.toLowerCase()}-weth`,
-        bridgeFeeTiers,
-        false,
-      );
+      if (pair.base !== 'WETH' && pair.quote === 'USDC') {
+        const mid = config.tokens[pair.base];
+        if (!mid) continue;
+        await discoverPairVenues(
+          mid.address,
+          weth.address,
+          `${pair.base.toLowerCase()}-weth`,
+          [100, 500, 3_000],
+          false,
+        );
+      } else if (pair.base === 'WETH' && pair.quote !== 'USDC') {
+        const mid = config.tokens[pair.quote];
+        if (!mid) continue;
+        await discoverPairVenues(
+          mid.address,
+          usdc.address,
+          `${pair.quote.toLowerCase()}-usdc`,
+          bridgeFeeTiers,
+          false,
+        );
+      }
     }
   }
 

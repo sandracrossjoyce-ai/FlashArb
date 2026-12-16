@@ -11,7 +11,7 @@ import { PROVIDER_LABELS, formatBps, formatUsd, timeAgo } from '@fla/shared';
 
 function formatSpotPrice(price: number): string {
   if (!Number.isFinite(price) || price <= 0) return '—';
-  const decimals = price >= 100 ? 2 : price >= 1 ? 4 : 5;
+  const decimals = price >= 100 ? 2 : price >= 1 ? 4 : price >= 0.01 ? 5 : 6;
   return `$${price.toLocaleString('en-US', {
     minimumFractionDigits: decimals,
     maximumFractionDigits: decimals,

@@ -62,6 +62,14 @@ describe('loadConfig pairs', () => {
     process.env.PAIRS = 'doge-usdc';
     expect(() => loadConfig()).toThrow(/unknown pair/i);
   });
+
+  it('accepts high-volatility WETH-borrowed Base pairs', () => {
+    process.env.PAIRS =
+      'weth-virtual,weth-brett,weth-degen,weth-toshi,weth-aero,weth-well,weth-morpho,weth-link';
+    const pairs = loadConfig().pairs;
+    expect(pairs).toHaveLength(8);
+    expect(pairs.every((pair) => pair.base === 'WETH')).toBe(true);
+  });
 });
 
 describe('loadConfig storage', () => {

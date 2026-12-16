@@ -269,7 +269,11 @@ export class ArbEngine {
 
     const basePriceUsd =
       this.priceCache.get(base.address.toLowerCase())?.price ??
-      this.impliedSpotPriceUsd(buyPool, base, quote);
+      (base.symbol === 'WETH'
+        ? this.lastEthPriceUsd
+        : base.symbol === 'USDC'
+          ? 1
+          : this.impliedSpotPriceUsd(buyPool, base, quote));
     if (!Number.isFinite(basePriceUsd) || basePriceUsd <= 0) {
       throw new Error('USD reference price unavailable yet');
     }
@@ -418,24 +422,37 @@ export class ArbEngine {
     pools: PoolState[],
     block: bigint,
   ): Promise<number> {
+    if (base.symbol === 'USDC') return 1;
+
     const key = base.address.toLowerCase();
     const cached = this.priceCache.get(key);
     if (cached && Date.now() - cached.at < 30_000) return cached.price;
 
-    const price = await getTokenPriceUsd(
-      client,
-      pools,
-      base.address,
-      quote.address,
-      base.decimals,
-      quote.decimals,
-      block,
-    );
+    // For WETH-borrowed pairs against a non-USDC counter-asset (e.g. WETH/VIRTUAL,
+    // WETH/DEGEN), price the borrowed WETH in USD via the WETH/USDC pools.
+    const price =
+      base.symbol === 'WETH' && quote.symbol !== 'USDC'
+        ? await getWethPriceUsd(
+            client,
+            this.pools,
+            base.address,
+            this.config.tokens.USDC.address,
+            block,
+          )
+        : await getTokenPriceUsd(
+            client,
+            pools,
+            base.address,
+            quote.address,
+            base.decimals,
+            quote.decimals,
+            block,
+          );
     if (price > 0) {
       this.priceCache.set(key, { price, at: Date.now() });
       return price;
     }
-    return cached?.price ?? 0;
+    return cached?.price ?? (base.symbol === 'WETH' ? this.lastEthPriceUsd : 0);
   }
 
   private async resolveEthPrice(
@@ -599,10 +616,15 @@ export class ArbEngine {
               aave: (Number(providerLiquidity.aave) / baseScale) * context.basePriceUsd,
             }
           : undefined;
+        const displayPriceUsd =
+          context.base.symbol === 'WETH' && context.quote.symbol !== 'USDC'
+            ? this.medianPoolSpotPriceUsd(context.pools, context.base, context.quote) ||
+              context.basePriceUsd
+            : context.basePriceUsd;
         markets.push({
           pair: context.pair.label,
           baseSymbol: context.base.symbol,
-          referencePriceUsd: context.basePriceUsd,
+          referencePriceUsd: displayPriceUsd,
           poolCount: context.pools.length,
           ...(bestSpread
             ? {
@@ -622,9 +644,15 @@ export class ArbEngine {
         (context) => context.base.symbol === 'WETH' && context.quote.symbol === 'USDC',
       );
       if (wethContext) {
-        const intermediates = contexts
-          .filter((context) => context.base.symbol !== 'WETH' && context.quote.symbol === 'USDC')
-          .map((context) => context.base);
+        const intermediateByAddr = new Map<string, TokenInfo>();
+        for (const context of contexts) {
+          if (context.base.symbol !== 'WETH' && context.quote.symbol === 'USDC') {
+            intermediateByAddr.set(context.base.address.toLowerCase(), context.base);
+          } else if (context.base.symbol === 'WETH' && context.quote.symbol !== 'USDC') {
+            intermediateByAddr.set(context.quote.address.toLowerCase(), context.quote);
+          }
+        }
+        const intermediates = [...intermediateByAddr.values()];
         const wethLiquidity = this.flashLiquidity.get(wethContext.base.address);
         const triangular = await detectTriangularOpportunities({
           weth: wethContext.base,
@@ -891,22 +919,35 @@ export class ArbEngine {
     return snapshots;
   }
 
+  private medianPoolSpotPriceUsd(
+    pools: PoolState[],
+    base: TokenInfo,
+    quote: TokenInfo,
+  ): number {
+    const prices = pools
+      .map((pool) => this.impliedSpotPriceUsd(pool, base, quote))
+      .filter((price) => Number.isFinite(price) && price > 0)
+      .sort((a, b) => a - b);
+    if (prices.length === 0) return 0;
+    return prices[Math.floor(prices.length / 2)]!;
+  }
+
   private impliedSpotPriceUsd(
     pool: PoolState,
     base: TokenInfo,
     quote: TokenInfo,
   ): number {
     const baseIsToken0 = pool.token0.toLowerCase() === base.address.toLowerCase();
+    let quotePerBase = 0;
 
     if (pool.kind === 'univ3' && pool.sqrtPriceX96 && pool.sqrtPriceX96 > 0n) {
       const decimals0 = baseIsToken0 ? base.decimals : quote.decimals;
       const decimals1 = baseIsToken0 ? quote.decimals : base.decimals;
       const token1PerToken0 = priceFromSqrtPriceX96(pool.sqrtPriceX96, decimals0, decimals1);
-      if (!Number.isFinite(token1PerToken0) || token1PerToken0 <= 0) return 0;
-      return baseIsToken0 ? token1PerToken0 : 1 / token1PerToken0;
-    }
-
-    if (
+      if (Number.isFinite(token1PerToken0) && token1PerToken0 > 0) {
+        quotePerBase = baseIsToken0 ? token1PerToken0 : 1 / token1PerToken0;
+      }
+    } else if (
       pool.reserve0 !== undefined &&
       pool.reserve1 !== undefined &&
       pool.reserve0 > 0n &&
@@ -916,11 +957,18 @@ export class ArbEngine {
       const reserveQuote =
         Number(baseIsToken0 ? pool.reserve1 : pool.reserve0) / 10 ** quote.decimals;
       if (reserveBase > 0 && Number.isFinite(reserveQuote / reserveBase)) {
-        return reserveQuote / reserveBase;
+        quotePerBase = reserveQuote / reserveBase;
       }
     }
 
-    return 0;
+    if (quotePerBase <= 0) return 0;
+    if (quote.symbol === 'USDC') return quotePerBase;
+    if (base.symbol === 'WETH') {
+      const ethPriceUsd =
+        this.priceCache.get(base.address.toLowerCase())?.price ?? this.lastEthPriceUsd;
+      return ethPriceUsd > 0 ? ethPriceUsd / quotePerBase : 0;
+    }
+    return quotePerBase;
   }
 
   private async requotePersistence(

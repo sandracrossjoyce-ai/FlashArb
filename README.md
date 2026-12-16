@@ -9,10 +9,10 @@ A Base-first flash-loan arbitrage monorepo: a Foundry atomic executor contract, 
 | Check | Result |
 | --- | --- |
 | `forge test` | 21 passing (plus optional live Base fork suite gated by `RUN_FORK_TESTS=true`) |
-| `npm test` | 99 passing (18 Vitest suites) |
+| `npm test` | 100 passing (18 Vitest suites) |
 | `npm run typecheck` | clean (`@fla/bot` + `@fla/web`) |
 | `npm run build` | clean (`tsup` + `next build`) |
-| Base address bytecode | 19/19 verified on Base mainnet |
+| Base address bytecode | 26/26 verified on Base mainnet |
 | `npm run verify:quotes` | 172 canonical quotes, 0 wei mismatches |
 | GBDT export parity | 40 rows; max Python ↔ TypeScript probability diff 5.6e-17 |
 | Postgres + Redis round-trip | totals reload, shared snapshot, and scan-lock handoff verified |
@@ -34,7 +34,7 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 
 ## Key capabilities & design
 
-- **Multi-DEX 2-hop & 3-hop triangular detection.** Discovers and quotes **Uniswap V3** (multiple fee tiers), **SushiSwap V2**, and **Aerodrome V2** (volatile and stable pools) across **7 registered Base pairs** (`weth-usdc`, `cbbtc-usdc`, `aero-usdc`, `cbeth-usdc`, `wsteth-usdc`, `weeth-usdc`, `eurc-usdc`) plus `Token/WETH` bridge pools for 3-hop `WETH ↔ Token ↔ USDC` triangular routes (up to 61 tracked pools).
+- **Multi-DEX 2-hop & 3-hop triangular detection.** Discovers and quotes **Uniswap V3** (multiple fee tiers), **SushiSwap V2**, and **Aerodrome V2** (volatile and stable pools) across **15 registered Base pairs** — 7 USDC-quoted blue-chip pairs (`weth-usdc`, `cbbtc-usdc`, `aero-usdc`, `cbeth-usdc`, `wsteth-usdc`, `weeth-usdc`, `eurc-usdc`) and 8 WETH-borrowed high-volatility pairs (`weth-virtual`, `weth-brett`, `weth-degen`, `weth-toshi`, `weth-aero`, `weth-well`, `weth-morpho`, `weth-link`) plus bridge pools for 3-hop `WETH ↔ Token ↔ USDC` triangular routes.
 - **Automatic liquidity-aware flash-loan routing.** `FlashLiquidityTracker` reads live Balancer V2 Vault (0% fee), Morpho Blue (0% fee), and Aave V3 `aToken` (0.05% fee) balances in a single batched multicall and automatically selects the lowest-fee provider with enough liquidity for each trade size.
 - **Local quotes first & RPC-budget friendly.** Runs exact Uniswap V3 tick-window math, SushiSwap V2 constant-product math, and Aerodrome V2 volatile math in-process, with optional `LOCAL_QUOTES_ONLY=true`, `SCAN_MIN_INTERVAL_MS`, WebSocket `newHeads` header reuse, and quote memoization to stay comfortably within free-tier RPC limits.
 - **On-chain profit gate & push/pull settlement.** `FlashArbExecutor` enforces non-zero `minAmountOut` on every leg, settles Balancer V2 via push (`safeTransfer`) and Aave V3 / Morpho Blue via exact approval, and reverts the entire atomic transaction if net profit does not clear `minProfit`.
@@ -89,7 +89,7 @@ CONFIRM_LIVE=NO
 RPC_URL=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
 WS_URL=wss://base-mainnet.g.alchemy.com/v2/YOUR_KEY
 EXECUTOR_ADDRESS=0x...   # deployed executor, or leave empty to detect only
-PAIRS=weth-usdc,cbbtc-usdc,aero-usdc,cbeth-usdc,wsteth-usdc,weeth-usdc,eurc-usdc
+PAIRS=weth-usdc,cbbtc-usdc,aero-usdc,cbeth-usdc,wsteth-usdc,weeth-usdc,eurc-usdc,weth-virtual,weth-brett,weth-degen,weth-toshi,weth-aero,weth-well,weth-morpho,weth-link
 MIN_PROFIT_USD=0.05
 MAX_LOAN_USD=2500
 SCAN_MIN_INTERVAL_MS=6000
@@ -159,7 +159,7 @@ curl http://127.0.0.1:8787/api/health
 ```
 
 - By default `infra/docker-compose.yml` binds both `8787` (bot API) and `3000` (web dashboard) to `127.0.0.1` only so neither is exposed directly to the internet.
-- If port `3000` is already used by another app on your server, remap `web` in `infra/docker-compose.yml` (for example `127.0.0.1:3010:3000`).
+- If port `3000` is already used by another app on your server, set `WEB_HOST_PORT=3010` in `.env` (used by `infra/docker-compose.yml`).
 - Put your Nginx/Caddy reverse proxy in front of the web port with HTTPS (Let's Encrypt) and HTTP Basic Auth / Password Access, and keep ports `3000` and `8787` closed in your firewall.
 
 ## Contract tests
