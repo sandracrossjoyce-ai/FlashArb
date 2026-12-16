@@ -1,22 +1,22 @@
 # Flash Loan Arbitrage — Base
 
-A Base-first flash-loan arbitrage monorepo: a Foundry executor contract, a TypeScript bot, and a Next.js read-only dashboard.
+A Base-first flash-loan arbitrage monorepo: a Foundry atomic executor contract, a TypeScript multi-DEX arbitrage bot, an offline Python ML opportunity scorer, and a Next.js 15 read-only dashboard.
 
 > **This is research software, not a money printer.** Flash-loan arbitrage is competitive, latency-sensitive, and can lose money on gas, slippage, and adverse selection. Nothing here is audited. Live mode is the default and broadcasts real transactions. Run `paper` mode until you have read every line and verified every address on-chain. See [docs/SECURITY.md](docs/SECURITY.md).
 
-## Verification snapshot (2026-12-15)
+## Verification snapshot (2026-12-16)
 
 | Check | Result |
 | --- | --- |
-| `forge test` | 21 passing |
-| `npm test` | 79 passing |
-| `npm run typecheck` | clean |
-| `npm run build` | clean (bot + web) |
-| Base address bytecode | 13/13 verified at block 70,242,600 |
-| `npm run verify:quotes` | 81 canonical quotes, 0 mismatches |
+| `forge test` | 21 passing (plus optional live Base fork suite gated by `RUN_FORK_TESTS=true`) |
+| `npm test` | 99 passing (18 Vitest suites) |
+| `npm run typecheck` | clean (`@fla/bot` + `@fla/web`) |
+| `npm run build` | clean (`tsup` + `next build`) |
+| Base address bytecode | 19/19 verified on Base mainnet |
+| `npm run verify:quotes` | 172 canonical quotes, 0 wei mismatches |
 | GBDT export parity | 40 rows; max Python ↔ TypeScript probability diff 5.6e-17 |
 | Postgres + Redis round-trip | totals reload, shared snapshot, and scan-lock handoff verified |
-| Deploy script | exercised on local Anvil |
+| Docker Compose stack | verified end-to-end (`bot`, `web`, `postgres`, `redis`) |
 | `npm audit` | 0 critical; advisories confined to optional wallet UI deps and build-time CSS tooling — see [SECURITY.md](docs/SECURITY.md#dependency-audit) |
 
 Re-run these after any change. The snapshot is evidence, not a guarantee.
@@ -25,35 +25,37 @@ Re-run these after any change. The snapshot is evidence, not a guarantee.
 
 | Package | Stack | Purpose |
 | --- | --- | --- |
-| `contracts/` | Solidity 0.8.28, Foundry, OpenZeppelin 5 | Atomic executor for Aave V3, Morpho, and Balancer flash loans, with typed Uniswap V3 / V2 / Aerodrome swaps |
-| `bot/` | TypeScript, viem, Fastify, pino, pg, redis, Vitest | Pool discovery, quoting, opportunity detection, planning, simulation/execution, risk control, dashboard API |
-| `web/` | Next.js 15, React 19, wagmi v2, RainbowKit | Read-only dashboard: PnL, opportunities, trades, runtime status, wallet connect |
-| `shared/` | TypeScript | Domain types, Base addresses, ABIs, fee constants, formatting |
-| `ai/` | Python, scikit-learn | Offline trainer for the optional opportunity-persistence scorer |
-| `infra/` | Docker | Container builds and a compose stack for bot + web + Postgres + Redis |
+| `contracts/` | Solidity 0.8.28, Foundry, OpenZeppelin 5 | Atomic executor for Aave V3, Morpho Blue, and Balancer V2 flash loans, with typed Uniswap V3, SushiSwap V2, and Aerodrome V2 swaps |
+| `bot/` | TypeScript, viem, Fastify, pino, pg, redis, Vitest | Multi-DEX pool discovery, local V3/V2 quoting, 2-hop & 3-hop triangular detection, liquidity-aware flash-loan routing, planning, simulation/execution, risk control, Telegram alerts, dashboard API |
+| `web/` | Next.js 15, React 19, wagmi v2, RainbowKit | Read-only 4-tab dashboard: Overview, Markets & Pools, live Profit Calculator, and Activity Log, with wallet connect and custom Flash Arb favicons |
+| `shared/` | TypeScript | Domain types, Base mainnet addresses, ABIs, fee constants, formatting |
+| `ai/` | Python, scikit-learn | Offline trainer for the optional opportunity-persistence scorer (logistic regression & GBDT) |
+| `infra/` | Docker | Container builds and a compose stack for `bot` + `web` + `postgres` + `redis` |
 
-## Why this shape
+## Key capabilities & design
 
-- **TypeScript-first bot.** viem gives typed contracts, multicall batching, and a small operational surface. A Rust hot path can be added later without changing the contract interface.
-- **Local quotes first.** The bot maintains a small Uniswap V3 tick window and runs exact v3-core swap math in-process. Quotes that would leave the window fall back to QuoterV2, so correctness never depends on the cache being complete.
-- **On-chain profit gate.** The executor only accepts a plan if the post-swap balance covers the pre-loan balance, the flash-loan repayment, and `minProfit`. Every swap also carries a non-zero `minAmountOut`.
-- **No custody.** The keeper can execute pre-validated plans but cannot withdraw. Profit is auto-swept to `profitRecipient`. The owner can pause, rotate the keeper, and manage the router allowlist.
-- **Live by default, paper optional.** `live` broadcasts and requires `CONFIRM_LIVE=YES` plus a funded keeper key. `paper` reads real Base state and simulates the exact `execute` call via `eth_call`; there is no synthetic demo dataset in the bot.
+- **Multi-DEX 2-hop & 3-hop triangular detection.** Discovers and quotes **Uniswap V3** (multiple fee tiers), **SushiSwap V2**, and **Aerodrome V2** (volatile and stable pools) across **7 registered Base pairs** (`weth-usdc`, `cbbtc-usdc`, `aero-usdc`, `cbeth-usdc`, `wsteth-usdc`, `weeth-usdc`, `eurc-usdc`) plus `Token/WETH` bridge pools for 3-hop `WETH ↔ Token ↔ USDC` triangular routes (up to 61 tracked pools).
+- **Automatic liquidity-aware flash-loan routing.** `FlashLiquidityTracker` reads live Balancer V2 Vault (0% fee), Morpho Blue (0% fee), and Aave V3 `aToken` (0.05% fee) balances in a single batched multicall and automatically selects the lowest-fee provider with enough liquidity for each trade size.
+- **Local quotes first & RPC-budget friendly.** Runs exact Uniswap V3 tick-window math, SushiSwap V2 constant-product math, and Aerodrome V2 volatile math in-process, with optional `LOCAL_QUOTES_ONLY=true`, `SCAN_MIN_INTERVAL_MS`, WebSocket `newHeads` header reuse, and quote memoization to stay comfortably within free-tier RPC limits.
+- **On-chain profit gate & push/pull settlement.** `FlashArbExecutor` enforces non-zero `minAmountOut` on every leg, settles Balancer V2 via push (`safeTransfer`) and Aave V3 / Morpho Blue via exact approval, and reverts the entire atomic transaction if net profit does not clear `minProfit`.
+- **No custody.** The keeper can execute pre-validated plans but cannot withdraw funds. Profit is auto-swept to `profitRecipient`. The owner can pause, rotate the keeper, and manage the router allowlist.
+- **Live by default, paper optional.** `live` broadcasts real transactions and requires `CONFIRM_LIVE=YES` plus a funded keeper key. `paper` reads real Base state and simulates the exact `execute` call via `eth_call`; there is no synthetic demo dataset in the bot.
 
 ## Architecture at a glance
 
 ```
-┌──────────────┐    HTTP/JSON     ┌────────────────┐    eth_call / tx    ┌──────────────────┐
-│  Next.js web │ ───────────────► │  Bot (Fastify) │ ──────────────────► │  Base RPC        │
-│  :3000       │ ◄─────────────── │  :8787         │ ◄────────────────── │  (HTTP or WS)    │
-└──────────────┘   /api/dashboard └───────┬────────┘                     └────────┬─────────┘
-                                          │                                       │
-                                   quote / simulate                               │
-                                          ▼                                       ▼
-                                  ┌───────────────┐                     ┌──────────────────┐
-                                  │ Uniswap V3    │                     │ FlashArbExecutor │
-                                  │ local/Quoter  │                     │ 3 flash loans    │
-                                  └───────────────┘                     └──────────────────┘
+┌──────────────────┐    HTTP/JSON        ┌──────────────────────┐    eth_call / tx    ┌──────────────────┐
+│  Next.js Web     │ ──────────────────► │  Bot (Fastify)       │ ──────────────────► │  Base RPC        │
+│  4-Tab Dashboard │ ◄────────────────── │  :8787               │ ◄────────────────── │  (HTTP + WS)     │
+│  :3000           │  /api/dashboard     └──────────┬───────────┘                     └────────┬─────────┘
+└──────────────────┘  /api/simulate-quote           │                                          │
+                                             quote / detect / plan                             │
+                                                    ▼                                          ▼
+                                      ┌───────────────────────────┐                  ┌──────────────────┐
+                                      │ UniV3 + SushiV2 + Aero V2 │                  │ FlashArbExecutor │
+                                      │ 2-hop & 3-hop + Liquidity │                  │ Balancer / Morpho│
+                                      └───────────────────────────┘                  │ / Aave V3 loans  │
+                                                                                     └──────────────────┘
 ```
 
 Full details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -62,11 +64,11 @@ Full details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ### Prerequisites
 
-- Node.js >= 20 (developed on v26)
+- Node.js >= 20
 - Git
 - Foundry (`forge`, `anvil`) — install with `foundryup`
 - Python 3.10+ only if you want to train the optional AI scorer
-- Docker is optional
+- Docker (optional, recommended for 24/7 VPS hosting)
 
 ### Install
 
@@ -78,38 +80,55 @@ cp .env.example .env
 
 On Windows PowerShell, use `Copy-Item .env.example .env`.
 
-### Run live (default)
+### Run in paper mode (recommended first — real chain data, no broadcasts)
 
 ```bash
 # .env
-RPC_URL=https://mainnet.base.org
-EXECUTOR_ADDRESS=0x...
-BOT_PRIVATE_KEY=0x...    # dedicated keeper key with gas money only
-CONFIRM_LIVE=YES
+BOT_MODE=paper
+CONFIRM_LIVE=NO
+RPC_URL=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+WS_URL=wss://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+EXECUTOR_ADDRESS=0x...   # deployed executor, or leave empty to detect only
+PAIRS=weth-usdc,cbbtc-usdc,aero-usdc,cbeth-usdc,wsteth-usdc,weeth-usdc,eurc-usdc
+MIN_PROFIT_USD=0.05
+MAX_LOAN_USD=2500
+SCAN_MIN_INTERVAL_MS=6000
+LOCAL_QUOTES_ONLY=true
+```
 
+Then start both the bot and dashboard:
+
+```bash
 npm run dev              # bot (:8787) + dashboard (:3000), Ctrl+C stops both
 ```
 
 Prefer separate terminals? Use `npm run dev:bot` and `npm run dev:web`.
 
-The bot refuses to start without `RPC_URL`, `EXECUTOR_ADDRESS`, `BOT_PRIVATE_KEY`, and `CONFIRM_LIVE=YES`. It discovers real pools and simulates every plan before broadcasting. Complete the [go-live checklist](docs/RUNBOOK.md#5-go-live-checklist) before arming a funded key.
+Paper mode discovers pools across Uniswap V3, SushiSwap V2, and Aerodrome V2, refreshes tick windows and reserves, quotes in-process (falling back to QuoterV2 unless `LOCAL_QUOTES_ONLY=true`), builds exact multi-leg calldata, and runs `simulateContract` via `eth_call`. Reverted simulations are recorded as reverted practice trades and never broadcast.
 
-### Run in paper mode (real chain data, no broadcasts)
+### Run live (real transactions)
 
 ```bash
 # .env
-BOT_MODE=paper
-RPC_URL=https://mainnet.base.org
-EXECUTOR_ADDRESS=0x...   # a deployed executor, or leave empty to only detect
+BOT_MODE=live
+RPC_URL=https://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+WS_URL=wss://base-mainnet.g.alchemy.com/v2/YOUR_KEY
+EXECUTOR_ADDRESS=0x...
+BOT_PRIVATE_KEY=0x...    # dedicated keeper key with gas ETH only
+CONFIRM_LIVE=YES
 ```
 
-Paper mode discovers pools, refreshes a local tick window, quotes with local v3-core math (falling back to QuoterV2 when a swap leaves the window), builds the exact calldata, and runs `simulateContract`. A reverted simulation is recorded as a reverted trade, never broadcast.
+The bot refuses to start in live mode without `RPC_URL`, `EXECUTOR_ADDRESS`, `BOT_PRIVATE_KEY`, and `CONFIRM_LIVE=YES`. Complete the [go-live checklist](docs/RUNBOOK.md#5-go-live-checklist) before arming a funded key.
 
-`PAIRS` selects the pairs to scan (default `weth-usdc`; `cbbtc-usdc` and `aero-usdc` are also registered). `WS_URL` is optional: with a WebSocket endpoint the bot reacts to new blocks; without one, or after a subscription failure, it polls at `SCAN_INTERVAL_MS`.
+### Live safety requirements
+
+- `CONFIRM_LIVE=YES` is a deliberate arming step; removing it stops live startup.
+- Use a dedicated keeper key (`BOT_PRIVATE_KEY`) with only gas ETH. Keep your owner key (`PRIVATE_KEY`) offline and never store it on a server.
+- Verify every address on-chain and complete the [go-live checklist](docs/RUNBOOK.md#5-go-live-checklist) before the first broadcast.
 
 ### Persistence (optional)
 
-By default history lives in `runtime/store-<mode>.json`, scoped per mode. Set `DATABASE_URL` to store opportunities, trades, and totals in Postgres instead, and `REDIS_URL` to add a shared dashboard snapshot plus a cross-instance scan lock:
+By default, history lives in `runtime/store-<mode>.json` at the repo root (resolved consistently whether started from the root or via `npm run dev`). Set `DATABASE_URL` to store opportunities, trades, and totals in Postgres, and `REDIS_URL` to add a shared dashboard snapshot plus a cross-instance scan lock:
 
 ```bash
 DATABASE_URL=postgres://fla:fla@127.0.0.1:5432/fla
@@ -117,15 +136,31 @@ REDIS_URL=redis://127.0.0.1:6379
 ```
 
 - The bot creates its tables on startup (`fla_opportunities`, `fla_trades`, `fla_store_meta`).
-- With Redis configured, only the instance holding the scan lock writes the shared snapshot. Other instances serve it, so a dashboard can point at any bot replica.
-- The scan lock fails closed. If Redis is configured but unreachable, the bot skips scans instead of risking duplicate trades across instances.
-- `docker compose` in `infra/` starts both services and wires these variables automatically.
+- With Redis configured, only the instance holding the scan lock writes the shared snapshot; other replicas serve it.
+- The scan lock fails closed: if Redis is configured but unreachable, the bot skips scans rather than risking duplicate trades.
+- `infra/docker-compose.yml` starts Postgres and Redis and wires these variables automatically.
 
-### Live safety requirements
+## Docker & VPS deployment (24/7 hosting)
 
-- `CONFIRM_LIVE=YES` is a deliberate arming step; removing it stops startup.
-- Use a dedicated keeper key with only gas money. Keep the owner key offline.
-- Verify every address on-chain and complete the [go-live checklist](docs/RUNBOOK.md#5-go-live-checklist) before the first broadcast.
+To run the bot, dashboard, Postgres, and Redis 24/7 on a Linux VPS (including panels like aaPanel with an Nginx reverse proxy):
+
+```bash
+# 1. Create and secure your .env (do NOT put owner PRIVATE_KEY on the server)
+cp .env.example .env
+chmod 600 .env
+# Edit .env with your RPC_URL, WS_URL, EXECUTOR_ADDRESS, PAIRS, TELEGRAM_*, and a strong BOT_API_ADMIN_TOKEN
+
+# 2. Build and start all 4 containers
+docker compose -f infra/docker-compose.yml up -d --build
+
+# 3. Verify health
+docker compose -f infra/docker-compose.yml ps
+curl http://127.0.0.1:8787/api/health
+```
+
+- By default `infra/docker-compose.yml` binds both `8787` (bot API) and `3000` (web dashboard) to `127.0.0.1` only so neither is exposed directly to the internet.
+- If port `3000` is already used by another app on your server, remap `web` in `infra/docker-compose.yml` (for example `127.0.0.1:3010:3000`).
+- Put your Nginx/Caddy reverse proxy in front of the web port with HTTPS (Let's Encrypt) and HTTP Basic Auth / Password Access, and keep ports `3000` and `8787` closed in your firewall.
 
 ## Contract tests
 
@@ -133,7 +168,14 @@ REDIS_URL=redis://127.0.0.1:6379
 npm run contracts:test
 ```
 
-The suite covers profitable Aave, Morpho, and Balancer routes, Uniswap V2 and Aerodrome routing, unprofitable plans, non-keeper calls, pause, unlisted routers, zero `minAmountOut`, expired deadlines, forged Aave/Morpho/Balancer callbacks, Aerodrome factory validation, and sweep authorization.
+The unit suite covers profitable Aave V3, Morpho Blue, and Balancer V2 routes (including Balancer push repayment), Uniswap V3 / SushiSwap V2 / Aerodrome V2 routing, unprofitable plans, non-keeper calls, pause, unlisted routers, zero `minAmountOut`, expired deadlines, forged callbacks, Aerodrome factory validation, and sweep authorization.
+
+To run the live Base mainnet fork tests (`contracts/test/FlashArbExecutorFork.t.sol`):
+
+```bash
+cd contracts
+RUN_FORK_TESTS=true forge test --match-contract FlashArbExecutorFork --fork-url "$BASE_RPC_URL" -vvv
+```
 
 ## Deploying the executor
 
@@ -153,7 +195,7 @@ export OWNER=0x...
 forge script script/Deploy.s.sol:Deploy --rpc-url base --broadcast --verify
 ```
 
-Verify every address first:
+Verify every configured Base address before deploying:
 
 ```bash
 npm run verify:addresses
@@ -168,35 +210,36 @@ This checks bytecode at each configured Base address. It does not prove the addr
 | `npm run dev` | Bot + dashboard together (Ctrl+C stops both) |
 | `npm run dev:bot` | Bot only in watch mode |
 | `npm run dev:web` | Next.js dashboard only |
-| `npm run build` | Build bot (tsup) and web (next build) |
-| `npm run typecheck` | TypeScript checks for both packages |
+| `npm run build` | Build bot (`tsup`) and web (`next build`) |
+| `npm run typecheck` | TypeScript checks for both `@fla/bot` and `@fla/web` |
 | `npm test` | Bot unit tests (Vitest) |
-| `npm run contracts:test` | Foundry tests |
+| `npm run contracts:test` | Foundry contract tests |
 | `npm run contracts:build` | `forge build` |
-| `npm run verify:addresses` | Check Base addresses for bytecode |
-| `npm run verify:quotes` | Compare local V3 quotes with canonical QuoterV2 |
-| `npm run ai:train` | Train the scorer from paper-mode JSONL data (Python deps required) |
+| `npm run verify:addresses` | Check Base addresses for deployed bytecode |
+| `npm run verify:quotes` | Compare local V3/V2 quotes with canonical on-chain quoters |
+| `npm run ai:train` | Train the scorer from `runtime/ai/*-paper.jsonl` (Python deps required) |
 
 ## Optional AI opportunity scorer
 
-The bot can log decision-time features, re-quote a sample on the next scan for persistence labels, and score candidates with an offline-trained logistic-regression or gradient-boosted tree model. Inference is deterministic, local, and pure TypeScript; there is **no LLM or Python service in the transaction path**.
+The bot can log decision-time features (`runtime/ai/features-<mode>.jsonl`), re-quote a rotating sample on the next scan for persistence labels (`runtime/ai/labels-<mode>.jsonl`), and score candidates with an offline-trained logistic-regression (schema v1) or gradient-boosted tree (schema v2) model. Inference is deterministic, local, and pure TypeScript; there is **no LLM or Python service in the transaction path**.
 
 ```bash
-# 1. Collect real paper-mode data
+# 1. Collect real paper-mode data (minimum 120 labeled opportunities required)
 BOT_MODE=paper
-AI_SCORER_MODE=off
+AI_SCORER_MODE=shadow
 AI_FEATURE_LOG=true
+AI_PERSISTENCE_SAMPLE=3
 
-# 2. Train after collecting enough labeled outcomes
+# 2. Train offline once >= 120 labeled rows are collected
 python -m pip install -r ai/requirements.txt
 npm run ai:train
 
-# 3. Evaluate without changing execution
+# 3. Evaluate in shadow mode without changing execution
 AI_SCORER_MODE=shadow
 AI_MODEL_PATH=./models/scorer-v1.json
 ```
 
-The baseline is logistic regression. For nonlinear route/regime interactions, train the tree ensemble on the same data and compare its held-out metrics before switching `AI_MODEL_PATH`:
+Train the nonlinear GBDT model on the same data and compare held-out metrics before switching `AI_MODEL_PATH`:
 
 ```bash
 python ai/train_scorer.py \
@@ -206,7 +249,7 @@ python ai/train_scorer.py \
   --out models/scorer-gbdt.json
 ```
 
-Only after held-out validation and a shadow run should you consider `AI_SCORER_MODE=enforce`. Even then the model can only reject or rank candidates: the deterministic planner, cooldown, risk manager, slippage limits, and on-chain `minProfit` gate remain authoritative. See [ai/README.md](ai/README.md) for the complete workflow and data-quality rules.
+Only after held-out validation and a shadow run should you consider `AI_SCORER_MODE=enforce`. Even then, the model can only reject or rank candidates: the deterministic planner, cooldown, risk manager, slippage limits, and on-chain `minProfit` gate remain authoritative. See [ai/README.md](ai/README.md) for the complete workflow and data-quality rules.
 
 ## Modes
 
@@ -217,15 +260,16 @@ Only after held-out validation and a shadow run should you consider `AI_SCORER_M
 
 ## API
 
-The bot exposes a small local API. The dashboard proxies `GET /api/dashboard` server-side so the browser never needs direct access to the bot.
+The bot exposes a small local API. The Next.js dashboard proxies `/api/dashboard` and `/api/simulate-quote` server-side so the browser never needs direct access to the bot.
 
 | Route | Method | Auth | Description |
 | --- | --- | --- | --- |
-| `/api/health` | GET | none | Liveness |
-| `/api/dashboard` | GET | none | Status, stats, opportunities, trades, PnL series |
+| `/api/health` | GET | none | Liveness probe |
+| `/api/dashboard` | GET | none | Status, stats, live markets, pools, top routes, opportunities, trades, PnL series |
 | `/api/status` | GET | none | Bot status only |
 | `/api/opportunities` | GET | none | Recent opportunities |
 | `/api/trades` | GET | none | Recent trades |
+| `/api/simulate-quote` | POST | none | Live profit/fee breakdown for a chosen route and loan size (Profit Calculator) |
 | `/api/control/pause` | POST | localhost or `X-Admin-Token` | Pause execution |
 | `/api/control/resume` | POST | localhost or `X-Admin-Token` | Resume execution |
 
@@ -235,34 +279,38 @@ The bot exposes a small local API. The dashboard proxies `GET /api/dashboard` se
 .
 ├── contracts/
 │   ├── src/FlashArbExecutor.sol
-│   ├── src/interfaces/          # Aave, Morpho, Balancer, Uniswap, Aerodrome
-│   ├── test/FlashArbExecutor.t.sol
+│   ├── src/interfaces/              # Aave V3, Morpho Blue, Balancer V2, UniV3, UniV2, Aerodrome
+│   ├── test/FlashArbExecutor.t.sol  # Unit test suite
+│   ├── test/FlashArbExecutorFork.t.sol # Optional Base mainnet fork tests
 │   └── script/Deploy.s.sol
 ├── bot/
-│   ├── src/config.ts            # zod-free, explicit env validation
-│   ├── src/chain/               # viem clients, block source, discovery, tick windows
-│   ├── src/core/                # AMM math, quoter, detector, planner
-│   ├── src/ai/                  # feature logging, persistence labels, local scorer
-│   ├── src/execution/           # simulate + live execution
-│   ├── src/state/               # JSON/Postgres store, Redis cache + scan lock, risk manager
-│   ├── src/api/                 # Fastify dashboard API
-│   └── test/                    # Vitest unit tests
+│   ├── src/config.ts                # Explicit env validation
+│   ├── src/env.ts                   # Monorepo-aware .env, runtime, and model path resolution
+│   ├── src/chain/                   # viem clients, WS/poll blocks, discovery, tick windows, flash liquidity
+│   ├── src/core/                    # AMM math, V3/V2 quoter, 2-hop detector, 3-hop triangular, planner
+│   ├── src/ai/                      # Feature logging, persistence labels, local TS scorer
+│   ├── src/execution/               # Simulate + live execution
+│   ├── src/state/                   # JSON/Postgres store, Redis cache + scan lock, risk manager
+│   ├── src/api/                     # Fastify dashboard & quote-simulator API
+│   └── test/                        # Vitest unit tests (18 suites)
 ├── web/
-│   └── src/app/                 # Next.js App Router dashboard
-├── shared/                      # types, addresses, ABIs, formatting
-├── ai/                          # offline scikit-learn trainer + data guide
-├── models/                      # trained model artifacts (gitignored)
-├── infra/                       # Dockerfiles + compose
-└── docs/                        # architecture, security, runbook
+│   └── src/
+│       ├── app/                     # Next.js App Router, API proxies, SVG/ICO/Apple favicons
+│       └── components/              # 4-tab dashboard UI (Overview, Markets, Calculator, Activity)
+├── shared/                          # Types, Base addresses, ABIs, formatting
+├── ai/                              # Offline scikit-learn trainer + data guide
+├── models/                          # Trained model artifacts (gitignored)
+├── infra/                           # Dockerfiles + docker-compose.yml
+└── docs/                            # Architecture, security, runbook
 ```
 
 ## What is intentionally not included
 
-- **Uniswap V3, SushiSwap V2, and Aerodrome V2 detection.** Discovery, quoting, detection, and planning cover Uniswap V3 fee tiers, Sushi V2 pairs, and Aerodrome V2 volatile/stable pools in a single scan loop.
-- **No sandwiching, frontrunning, or victim-oriented MEV.** The strategy is two-venue arbitrage on public pools.
-- **Postgres/Redis are optional.** JSON is the zero-dependency default; the database schema is created automatically and stores the same recent-history window the dashboard shows.
-- **No in-process EVM.** Local V3 quoting is a narrow port of the v3-core swap path, not a general EVM. Swaps outside the loaded tick window use QuoterV2.
-- **No automatic deployment from the dashboard.** The dashboard is read-only. Control is via the local API or a Telegram notification channel.
+- **No sandwiching, frontrunning, or victim-oriented MEV.** The strategy is public-pool spatial and triangular arbitrage only.
+- **No custody in the bot or executor.** Profits sweep directly to `profitRecipient`; the keeper wallet only pays gas.
+- **Postgres/Redis are optional.** JSON is the zero-dependency default; the Postgres schema is created automatically when `DATABASE_URL` is set.
+- **No in-process EVM.** Local quoting covers exact Uniswap V3 tick-window math, SushiSwap V2, and Aerodrome V2 math; swaps outside the loaded V3 tick window fall back to QuoterV2 (unless `LOCAL_QUOTES_ONLY=true`).
+- **No automatic contract deployment or trading controls from the public dashboard.** The dashboard is read-only; pause/resume control is restricted to localhost or `X-Admin-Token`, with alerts delivered via Telegram.
 
 ## Documentation
 
