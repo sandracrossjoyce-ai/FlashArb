@@ -13,7 +13,7 @@ import type { BotPublicClient } from './client';
 export type ProviderLiquidity = Record<ProviderName, bigint>;
 
 const ALL_PROVIDERS: ProviderName[] = ['balancer', 'morpho', 'aave'];
-const REFRESH_INTERVAL_MS = 120_000;
+const REFRESH_INTERVAL_MS = 600_000;
 
 /**
  * Pick the lowest-fee flash-loan provider with enough liquidity for `loanAmount`.

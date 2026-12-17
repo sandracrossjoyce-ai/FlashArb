@@ -12,8 +12,11 @@ import type { BotPublicClient } from './client';
 const WORDS_EACH_SIDE = 2;
 /** Safety cap so a pathological bitmap cannot turn into thousands of calls. */
 const MAX_INITIALIZED_TICKS = 2_048;
-/** Reload the window periodically so LP changes deeper in the book are seen. */
-const REFRESH_INTERVAL_MS = 120_000;
+/**
+ * Reload the window periodically so LP changes deeper in the book are seen.
+ * Price movement toward either edge still triggers an immediate reload.
+ */
+const REFRESH_INTERVAL_MS = 1_800_000;
 /** Public RPCs throttle wide bursts; load four pools at a time. */
 const CONCURRENCY = 4;
 

@@ -303,18 +303,23 @@ export class AaveLiquidationMonitor {
 
     const candidates: LiquidationCandidate[] = [];
     const inactive: Address[] = [];
+    const readClient = this.logsClient ?? client;
 
     for (let start = 0; start < list.length; start += MULTICALL_CHUNK_SIZE) {
       const slice = list.slice(start, start + MULTICALL_CHUNK_SIZE);
-      const results = await client.multicall({
-        contracts: slice.map((user) => ({
-          address: BASE_ADDRESSES.aavePool,
-          abi: aavePoolAbi,
-          functionName: 'getUserAccountData' as const,
-          args: [user] as const,
-        })),
-        allowFailure: true,
-      });
+      const contracts = slice.map((user) => ({
+        address: BASE_ADDRESSES.aavePool,
+        abi: aavePoolAbi,
+        functionName: 'getUserAccountData' as const,
+        args: [user] as const,
+      }));
+      let results;
+      try {
+        results = await readClient.multicall({ contracts, allowFailure: true });
+      } catch {
+        if (readClient === client) throw new Error('Aave getUserAccountData multicall failed');
+        results = await client.multicall({ contracts, allowFailure: true });
+      }
 
       results.forEach((result, index) => {
         if (result.status !== 'success') return;

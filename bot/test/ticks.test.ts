@@ -121,7 +121,7 @@ describe('refreshTicks', () => {
 
   it('keeps the previous window when the load fails', async () => {
     const ticks = new Map([[10_000, -500n]]);
-    const updatedAt = Date.now() - 180_000;
+    const updatedAt = Date.now() - 2_000_000;
     const pool = makePool({
       ticks,
       tickWords: new Map([[0, [10_000]]]),
@@ -141,7 +141,7 @@ describe('refreshTicks', () => {
 
   it('keeps the previous window when only the ticks call fails', async () => {
     const ticks = new Map([[10_000, -500n]]);
-    const updatedAt = Date.now() - 180_000;
+    const updatedAt = Date.now() - 2_000_000;
     const pool = makePool({
       ticks,
       tickWords: new Map([[0, [10_000]]]),
