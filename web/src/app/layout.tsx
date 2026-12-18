@@ -3,6 +3,8 @@ import '@rainbow-me/rainbowkit/styles.css';
 import './globals.css';
 import { Providers } from '@/components/providers';
 
+export const dynamic = 'force-dynamic';
+
 export const metadata: Metadata = {
   title: 'Flash Arb — Base dashboard',
   description:
