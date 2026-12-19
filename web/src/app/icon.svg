@@ -1,29 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
   <defs>
     <linearGradient id="bg" x1="6" y1="4" x2="58" y2="60" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#b8f34a" />
-      <stop offset="100%" stop-color="#7ef29d" />
+      <stop offset="0%" stop-color="#00dc82" />
+      <stop offset="100%" stop-color="#75edae" />
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)" stroke="#081009" stroke-opacity="0.18" stroke-width="2" />
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#bg)" stroke="#0a0a0a" stroke-opacity="0.22" stroke-width="2" />
   <path
     d="M15.5 28.5A17 17 0 0 1 26.5 16"
-    stroke="#081009"
-    stroke-opacity="0.32"
+    stroke="#0a0a0a"
+    stroke-opacity="0.3"
     stroke-width="3.2"
     stroke-linecap="round"
   />
   <path
     d="M48.5 35.5A17 17 0 0 1 37.5 48"
-    stroke="#081009"
-    stroke-opacity="0.32"
+    stroke="#0a0a0a"
+    stroke-opacity="0.3"
     stroke-width="3.2"
     stroke-linecap="round"
   />
   <path
     d="M36.5 11.5L19.5 34.5H31L27.5 52.5L44.5 29.5H33L36.5 11.5Z"
-    fill="#081009"
-    stroke="#081009"
+    fill="#171717"
+    stroke="#171717"
     stroke-width="1.5"
     stroke-linejoin="round"
   />

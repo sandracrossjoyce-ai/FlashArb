@@ -26,8 +26,8 @@ export function Providers({ children }: { children: ReactNode }) {
       <QueryClientProvider client={queryClient}>
         <RainbowKitProvider
           theme={darkTheme({
-            accentColor: '#b8f34a',
-            accentColorForeground: '#0a0d09',
+            accentColor: '#00dc82',
+            accentColorForeground: '#171717',
             borderRadius: 'medium',
             fontStack: 'system',
           })}

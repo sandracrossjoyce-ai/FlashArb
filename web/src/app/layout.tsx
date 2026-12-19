@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from 'next';
 import '@rainbow-me/rainbowkit/styles.css';
+import './design-tokens.css';
 import './globals.css';
 import { Providers } from '@/components/providers';
 
@@ -12,7 +13,7 @@ export const metadata: Metadata = {
 };
 
 export const viewport: Viewport = {
-  themeColor: '#070a08',
+  themeColor: '#0a0a0a',
   width: 'device-width',
   initialScale: 1,
 };
