@@ -4,6 +4,7 @@ import { useState } from 'react';
 import type { RouteBreakdownSnapshot } from '@fla/shared';
 import { formatUsd } from '@fla/shared';
 import { useDashboard } from '@/lib/use-dashboard';
+import { AiAnalystPanel } from '@/components/ai-analyst-panel';
 import { HeroBanner } from '@/components/hero-banner';
 import { HowItWorks } from '@/components/how-it-works';
 import { LiquidationsPanel } from '@/components/liquidations-panel';
@@ -16,7 +17,13 @@ import { StatusPanel } from '@/components/status-panel';
 import { TradesTable } from '@/components/trades-table';
 import { WalletBar } from '@/components/wallet-bar';
 
-type DashboardTab = 'overview' | 'markets' | 'liquidations' | 'calculator' | 'activity';
+type DashboardTab =
+  | 'overview'
+  | 'markets'
+  | 'liquidations'
+  | 'calculator'
+  | 'activity'
+  | 'analyst';
 
 export default function Page() {
   const { data, isLoading, error } = useDashboard();
@@ -138,6 +145,14 @@ export default function Page() {
               Activity Log
               <span className="tab-count">{activityCount}</span>
             </button>
+            <button
+              type="button"
+              className={`tab-btn ${activeTab === 'analyst' ? 'active' : ''}`}
+              onClick={() => setActiveTab('analyst')}
+            >
+              AI Analyst
+              <span className="tab-count tab-count-ai">NVIDIA</span>
+            </button>
           </nav>
 
           {activeTab === 'overview' ? (
@@ -246,6 +261,8 @@ export default function Page() {
               <TradesTable trades={data.trades} now={now} />
             </div>
           ) : null}
+
+          {activeTab === 'analyst' ? <AiAnalystPanel data={data} /> : null}
 
           <footer className="footer">
             <span>
