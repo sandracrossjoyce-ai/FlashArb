@@ -5,7 +5,7 @@ export const dynamic = 'force-dynamic';
 
 const BOT_API = process.env.BOT_API_URL ?? 'http://127.0.0.1:8787';
 const DEFAULT_NVIDIA_BASE_URL = 'https://integrate.api.nvidia.com/v1';
-const DEFAULT_NVIDIA_MODEL = 'meta/llama-3.3-70b-instruct';
+const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b';
 
 const MAX_MESSAGE_CHARS = 1_500;
 const MAX_HISTORY_ITEMS = 6;
@@ -25,6 +25,7 @@ interface AnalystRequestBody {
 interface NvidiaChoice {
   message?: {
     content?: string | null;
+    reasoning_content?: string | null;
   };
 }
 
@@ -276,8 +277,9 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         model,
         temperature: 0.2,
         top_p: 0.8,
-        max_tokens: 700,
+        max_tokens: 1_000,
         stream: false,
+        chat_template_kwargs: { enable_thinking: false },
         messages: [
           {
             role: 'system',
@@ -294,18 +296,21 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     if (!upstream.ok) {
       const upstreamMsg =
         payload.error?.message || payload.detail || `NVIDIA API returned HTTP ${upstream.status}`;
-      return NextResponse.json(
-        { error: `NVIDIA API error: ${upstreamMsg}` },
-        { status: upstream.status === 401 || upstream.status === 403 ? 502 : 502 },
-      );
+      // Return JSON over HTTP 200 so reverse proxies / Cloudflare do not replace
+      // our diagnostic error body with a generic 502 HTML page.
+      return NextResponse.json({
+        reply: null,
+        error: `NVIDIA API error (${upstream.status}): ${upstreamMsg}`,
+      });
     }
 
-    const reply = payload.choices?.[0]?.message?.content?.trim();
+    const messageObj = payload.choices?.[0]?.message;
+    const reply = (messageObj?.content ?? messageObj?.reasoning_content ?? '').trim();
     if (!reply) {
-      return NextResponse.json(
-        { error: 'NVIDIA API returned an empty response. Please try again.' },
-        { status: 502 },
-      );
+      return NextResponse.json({
+        reply: null,
+        error: 'NVIDIA API returned an empty response. Please try again.',
+      });
     }
 
     return NextResponse.json({
@@ -322,6 +327,6 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
         : error instanceof Error
           ? `Could not reach NVIDIA API: ${error.message}`
           : 'Could not reach NVIDIA API.';
-    return NextResponse.json({ error: detail }, { status: 504 });
+    return NextResponse.json({ reply: null, error: detail });
   }
 }

@@ -67,7 +67,11 @@ export function AiAnalystPanel({ data }: AiAnalystPanelProps) {
       })
       .catch(() => {
         if (active) {
-          setStatus({ configured: false, provider: 'NVIDIA NIM', model: 'meta/llama-3.3-70b-instruct' });
+          setStatus({
+            configured: false,
+            provider: 'NVIDIA NIM',
+            model: 'nvidia/nemotron-3.5-lightning-30b-a3b',
+          });
         }
       });
     return () => {
@@ -144,7 +148,7 @@ export function AiAnalystPanel({ data }: AiAnalystPanelProps) {
   };
 
   const configured = status?.configured ?? false;
-  const activeModel = status?.model ?? 'meta/llama-3.3-70b-instruct';
+  const activeModel = status?.model ?? 'nvidia/nemotron-3.5-lightning-30b-a3b';
 
   return (
     <div className="stack">
