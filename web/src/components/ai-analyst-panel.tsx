@@ -1,7 +1,118 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { DashboardData } from '@fla/shared';
+
+function renderInline(text: string): ReactNode[] {
+  const tokens: ReactNode[] = [];
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g;
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIndex) {
+      tokens.push(text.slice(lastIndex, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith('`') && token.endsWith('`')) {
+      tokens.push(<code key={key++}>{token.slice(1, -1)}</code>);
+    } else if (token.startsWith('**') && token.endsWith('**')) {
+      tokens.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith('*') && token.endsWith('*')) {
+      tokens.push(<em key={key++}>{token.slice(1, -1)}</em>);
+    }
+    lastIndex = pattern.lastIndex;
+  }
+
+  if (lastIndex < text.length) {
+    tokens.push(text.slice(lastIndex));
+  }
+
+  return tokens;
+}
+
+function FormattedReply({ content }: { content: string }) {
+  const lines = content.replace(/\r\n/g, '\n').split('\n');
+  const blocks: ReactNode[] = [];
+  let i = 0;
+  let blockKey = 0;
+
+  while (i < lines.length) {
+    const raw = lines[i] ?? '';
+    const trimmed = raw.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    const headingMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push(
+        <div key={blockKey++} className="ai-md-heading">
+          {renderInline(headingMatch[2] ?? '')}
+        </div>,
+      );
+      i++;
+      continue;
+    }
+
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^[-*•]\s+/.test((lines[i] ?? '').trim())) {
+        items.push((lines[i] ?? '').trim().replace(/^[-*•]\s+/, ''));
+        i++;
+      }
+      blocks.push(
+        <ul key={blockKey++} className="ai-md-list">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInline(item)}</li>
+          ))}
+        </ul>,
+      );
+      continue;
+    }
+
+    if (/^\d+\.\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length && /^\d+\.\s+/.test((lines[i] ?? '').trim())) {
+        items.push((lines[i] ?? '').trim().replace(/^\d+\.\s+/, ''));
+        i++;
+      }
+      blocks.push(
+        <ol key={blockKey++} className="ai-md-list ai-md-ol">
+          {items.map((item, idx) => (
+            <li key={idx}>{renderInline(item)}</li>
+          ))}
+        </ol>,
+      );
+      continue;
+    }
+
+    const paragraphLines: string[] = [];
+    while (
+      i < lines.length &&
+      (lines[i] ?? '').trim() !== '' &&
+      !/^(#{1,3}\s+|[-*•]\s+|\d+\.\s+)/.test((lines[i] ?? '').trim())
+    ) {
+      paragraphLines.push((lines[i] ?? '').trim());
+      i++;
+    }
+    blocks.push(
+      <p key={blockKey++} className="ai-md-p">
+        {paragraphLines.map((line, idx) => (
+          <Fragment key={idx}>
+            {idx > 0 ? <br /> : null}
+            {renderInline(line)}
+          </Fragment>
+        ))}
+      </p>,
+    );
+  }
+
+  return <div className="ai-md">{blocks}</div>;
+}
 
 interface AnalystStatus {
   configured: boolean;
@@ -246,7 +357,13 @@ export function AiAnalystPanel({ data }: AiAnalystPanelProps) {
                     {msg.model ? `${msg.botBlock ? ' · ' : ''}${msg.model}` : ''}
                   </span>
                 </div>
-                <div className="ai-bubble-body">{msg.content}</div>
+                <div className="ai-bubble-body">
+                  {msg.role === 'assistant' ? (
+                    <FormattedReply content={msg.content} />
+                  ) : (
+                    msg.content
+                  )}
+                </div>
               </article>
             ))
           )}
