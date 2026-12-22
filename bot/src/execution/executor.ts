@@ -281,7 +281,16 @@ export class ExecutionService {
         error: message,
       };
       this.store.recordTrade(trade);
-      this.risk.recordResult(0, false);
+      // Only count failures after a real broadcast attempt (simulation passed).
+      // Pre-broadcast eth_call reverts cost zero gas and are normal in DEX arb
+      // when another bot closes the spread first.
+      if (simulationOutcome === 'ok') {
+        const risk = this.risk.recordResult(0, false);
+        if (!risk.ok) {
+          await this.notifier.send(`Bot paused: ${risk.reason ?? 'risk limit'}`);
+          logger.warn({ reason: risk.reason }, 'Risk manager paused the bot');
+        }
+      }
       await this.notifier.send(`Execution error ${opportunity.pair}: ${message.slice(0, 180)}`);
       return { trade, status: 'reverted', simulation: simulationOutcome };
     }
@@ -297,7 +306,8 @@ export class ExecutionService {
       return { status, reason: error, simulation };
     }
 
-    this.risk.recordResult(0, false);
+    // Practice-mode simulations spend zero gas and should never trip the live
+    // consecutive-failures circuit breaker.
     const trade: Trade = {
       id: randomUUID(),
       opportunityId: opportunity.id,

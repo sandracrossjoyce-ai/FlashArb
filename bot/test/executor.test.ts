@@ -175,4 +175,147 @@ describe('ExecutionService', () => {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it('does not pause the bot on repeated paper simulation reverts', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fla-executor-paper-'));
+    try {
+      const config = { ...makeConfig(), mode: 'paper' as const, dryRun: true };
+      const store = new Store('paper', { runtimeDir: tempDir });
+      const risk = new RiskManager(25, 5);
+      const notifier = new Notifier(undefined);
+
+      const publicClient = {
+        readContract: vi
+          .fn()
+          .mockResolvedValue('0x000000000000000000000000000000000000beef' as Address),
+        simulateContract: vi.fn().mockRejectedValue(new Error('Too little received')),
+      } as unknown as BotPublicClient;
+
+      const service = new ExecutionService(config, { publicClient }, store, risk, notifier);
+
+      const opportunity: Opportunity = {
+        id: 'opp-paper-1',
+        createdAt: Date.now(),
+        pair: 'cbBTC/USDC',
+        direction: 'cbBTC/USDC 0.05% → cbBTC/USDC 0.30%',
+        buyVenue: 'cbBTC/USDC 0.05%',
+        sellVenue: 'cbBTC/USDC 0.30%',
+        provider: 'balancer',
+        loanToken: 'cbBTC',
+        loanAmount: '1000000',
+        loanAmountUsd: 900,
+        expectedProfit: '1000',
+        expectedProfitUsd: 0.9,
+        spreadBps: 10,
+        gasCostUsd: 0.05,
+        status: 'detected',
+        legs: [],
+      };
+
+      const plan: ArbParams = {
+        provider: 2,
+        asset: BASE_TOKENS.CBBTC.address,
+        amount: 1_000_000n,
+        minProfit: 100n,
+        deadline: BigInt(Math.floor(Date.now() / 1000) + 90),
+        swaps: [],
+      };
+
+      for (let i = 0; i < 8; i++) {
+        const res = await service.execute({ ...opportunity, id: `opp-paper-${i}` }, plan, 90_000, 3_000);
+        expect(res.status).toBe('reverted');
+        expect(res.simulation).toBe('revert');
+      }
+
+      expect(risk.canTrade().ok).toBe(true);
+      expect(risk.snapshot().paused).toBe(false);
+      expect(risk.snapshot().consecutiveFailures).toBe(0);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('ignores live pre-broadcast simulation reverts for risk pause, but pauses on real on-chain reverts', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fla-executor-live-revert-'));
+    try {
+      const config = makeConfig();
+      const store = new Store('live', { runtimeDir: tempDir });
+      const risk = new RiskManager(25, 3);
+      const notifier = new Notifier(undefined);
+
+      const simulateContract = vi.fn().mockRejectedValue(new Error('Too little received'));
+      const waitForTransactionReceipt = vi.fn().mockResolvedValue({
+        status: 'reverted',
+        gasUsed: 100_000n,
+        effectiveGasPrice: 1_000_000_000n,
+        logs: [],
+      });
+      const publicClient = {
+        simulateContract,
+        waitForTransactionReceipt,
+      } as unknown as BotPublicClient;
+      const wallet = {
+        writeContract: vi.fn().mockResolvedValue(('0x' + 'cd'.repeat(32)) as Hash),
+      } as unknown as WalletClient;
+      const account = {
+        address: '0x000000000000000000000000000000000000beef' as Address,
+      } as Account;
+
+      const service = new ExecutionService(
+        config,
+        { publicClient, wallet, account },
+        store,
+        risk,
+        notifier,
+      );
+
+      const opportunity: Opportunity = {
+        id: 'opp-live-1',
+        createdAt: Date.now(),
+        pair: 'cbBTC/USDC',
+        direction: 'cbBTC/USDC 0.05% → cbBTC/USDC 0.30%',
+        buyVenue: 'cbBTC/USDC 0.05%',
+        sellVenue: 'cbBTC/USDC 0.30%',
+        provider: 'balancer',
+        loanToken: 'cbBTC',
+        loanAmount: '1000000',
+        loanAmountUsd: 900,
+        expectedProfit: '1000',
+        expectedProfitUsd: 0.9,
+        spreadBps: 10,
+        gasCostUsd: 0.05,
+        status: 'detected',
+        legs: [],
+      };
+      const plan: ArbParams = {
+        provider: 2,
+        asset: BASE_TOKENS.CBBTC.address,
+        amount: 1_000_000n,
+        minProfit: 100n,
+        deadline: BigInt(Math.floor(Date.now() / 1000) + 90),
+        swaps: [],
+      };
+
+      // 5 pre-broadcast simulation reverts should NOT trip the circuit breaker
+      for (let i = 0; i < 5; i++) {
+        const res = await service.execute({ ...opportunity, id: `opp-sim-${i}` }, plan, 90_000, 3_000);
+        expect(res.status).toBe('reverted');
+        expect(res.simulation).toBe('revert');
+      }
+      expect(risk.canTrade().ok).toBe(true);
+      expect(wallet.writeContract).not.toHaveBeenCalled();
+
+      // 3 real on-chain reverted transactions SHOULD trip the circuit breaker
+      simulateContract.mockResolvedValue({ request: { gas: 150_000n } });
+      for (let i = 0; i < 3; i++) {
+        const res = await service.execute({ ...opportunity, id: `opp-tx-${i}` }, plan, 90_000, 3_000);
+        expect(res.status).toBe('reverted');
+        expect(res.simulation).toBe('ok');
+      }
+      expect(risk.canTrade().ok).toBe(false);
+      expect(risk.snapshot().reason).toBe('consecutive-failures');
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
