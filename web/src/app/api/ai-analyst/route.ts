@@ -142,7 +142,13 @@ function buildLiveContext(snapshot: DashboardData | null): string {
       lastError: snapshot.status.lastError,
       aiFilter: snapshot.status.ai,
     },
-    stats: snapshot.stats,
+    stats: {
+      ...snapshot.stats,
+      note:
+        snapshot.status.dryRun
+          ? 'In Practice Mode, netProfitUsd reflects verified Practice OK simulations minus est. gas; detectedPotentialUsd reflects de-duplicated best-1-per-scan-burst spreads.'
+          : 'Live Mode realized on-chain metrics.',
+    },
     topRoutes: (snapshot.topRoutes ?? []).slice(0, 8).map((r) => ({
       pair: r.pair,
       route: r.routeLabel ?? `${r.buyVenue} → ${r.sellVenue}`,

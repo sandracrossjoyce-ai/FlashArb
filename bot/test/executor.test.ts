@@ -37,6 +37,7 @@ function makeConfig(): BotConfig {
       scanIntervalMs: 4_000,
       minScanIntervalMs: 0,
       localQuotesOnly: false,
+      maxExecutionsPerScan: 1,
       cooldownMs: 20_000,
       dailyLossLimitUsd: 25,
       preferredProvider: 'balancer',

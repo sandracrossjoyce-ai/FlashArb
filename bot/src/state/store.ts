@@ -29,6 +29,7 @@ interface SharedSnapshot {
   totalTrades: number;
   stats: Stats;
   pnlSeries: PnlPoint[];
+  potentialPnlSeries?: PnlPoint[];
   updatedAt: number;
 }
 
@@ -40,6 +41,7 @@ export interface StoreOptions {
 
 const MAX_OPPORTUNITIES = 100;
 const MAX_TRADES = 250;
+const BURST_WINDOW_MS = 4_000;
 const REDIS_SNAPSHOT_TTL_SEC = 300;
 const REDIS_SNAPSHOT_MAX_AGE_MS = 60_000;
 
@@ -282,6 +284,7 @@ export class Store {
       opportunities: this.opportunities.slice(0, 50),
       trades: this.trades.slice(0, 50),
       pnlSeries: this.buildPnlSeries(),
+      potentialPnlSeries: this.buildPotentialPnlSeries(),
       generatedAt: Date.now(),
     };
   }
@@ -311,6 +314,7 @@ export class Store {
       opportunities: shared.opportunities.slice(0, 50),
       trades: shared.trades.slice(0, 50),
       pnlSeries: shared.pnlSeries,
+      potentialPnlSeries: shared.potentialPnlSeries ?? this.buildPotentialPnlSeries(),
       generatedAt: Date.now(),
     };
   }
@@ -355,52 +359,135 @@ export class Store {
     }
   }
 
+  private collectBursts(): Array<{ opp: Opportunity; netUsd: number }> {
+    const ordered = this.opportunities
+      .slice()
+      .sort((a, b) => a.createdAt - b.createdAt);
+    if (ordered.length === 0) return [];
+
+    const bursts: Array<{ opp: Opportunity; netUsd: number }> = [];
+    let burstStart = ordered[0]!.createdAt;
+    let bestOpp = ordered[0]!;
+    let bestNet = Math.max(0, bestOpp.expectedProfitUsd - bestOpp.gasCostUsd);
+
+    for (let i = 1; i < ordered.length; i++) {
+      const current = ordered[i]!;
+      const currentNet = Math.max(0, current.expectedProfitUsd - current.gasCostUsd);
+      if (current.createdAt - burstStart <= BURST_WINDOW_MS) {
+        if (currentNet > bestNet) {
+          bestOpp = current;
+          bestNet = currentNet;
+        }
+      } else {
+        if (bestNet > 0) bursts.push({ opp: bestOpp, netUsd: bestNet });
+        burstStart = current.createdAt;
+        bestOpp = current;
+        bestNet = currentNet;
+      }
+    }
+    if (bestNet > 0) bursts.push({ opp: bestOpp, netUsd: bestNet });
+    return bursts;
+  }
+
   private buildStats(uptimeSec: number): Stats {
-    const resolved = this.trades.filter(
-      (trade) => trade.status === 'confirmed' || trade.status === 'reverted',
-    );
+    const isPaper = this.mode === 'paper';
     const confirmed = this.trades.filter((trade) => trade.status === 'confirmed');
+    const simulated = this.trades.filter((trade) => trade.status === 'simulated');
     const reverted = this.trades.filter((trade) => trade.status === 'reverted');
 
-    const totalProfitUsd = confirmed.reduce((sum, trade) => sum + trade.profitUsd, 0);
+    // In paper mode, winning outcomes are `simulated` (Practice OK) minus est. gas.
+    // In live mode, strictly count on-chain `confirmed` receipts minus real ETH gas.
+    const winners = isPaper ? simulated : confirmed;
+    const resolved = this.trades.filter((trade) =>
+      isPaper
+        ? trade.status === 'simulated' || trade.status === 'reverted'
+        : trade.status === 'confirmed' || trade.status === 'reverted',
+    );
+
+    const totalProfitUsd = winners.reduce((sum, trade) => sum + trade.profitUsd, 0);
     const totalGasUsd = resolved.reduce((sum, trade) => sum + trade.gasCostUsd, 0);
     const startOfDay = new Date();
     startOfDay.setHours(0, 0, 0, 0);
+    const startOfDayMs = startOfDay.getTime();
+
     const todayProfitUsd = resolved
-      .filter((trade) => trade.createdAt >= startOfDay.getTime())
-      .reduce(
-        (sum, trade) => sum + (trade.status === 'confirmed' ? trade.profitUsd : 0) - trade.gasCostUsd,
-        0,
-      );
+      .filter((trade) => trade.createdAt >= startOfDayMs)
+      .reduce((sum, trade) => {
+        const isWin = isPaper ? trade.status === 'simulated' : trade.status === 'confirmed';
+        return sum + (isWin ? trade.profitUsd : 0) - trade.gasCostUsd;
+      }, 0);
+
+    const bursts = this.collectBursts();
+    const detectedPotentialUsd = bursts.reduce((sum, burst) => sum + burst.netUsd, 0);
+    const todayDetectedPotentialUsd = bursts
+      .filter((burst) => burst.opp.createdAt >= startOfDayMs)
+      .reduce((sum, burst) => sum + burst.netUsd, 0);
 
     return {
       totalTrades: this.totalTrades,
       confirmed: confirmed.length,
+      simulated: simulated.length,
       reverted: reverted.length,
-      winRate: resolved.length > 0 ? confirmed.length / resolved.length : 0,
+      winRate: resolved.length > 0 ? winners.length / resolved.length : 0,
       totalProfitUsd,
       totalGasUsd,
       netProfitUsd: totalProfitUsd - totalGasUsd,
       todayProfitUsd,
+      detectedPotentialUsd,
+      todayDetectedPotentialUsd,
+      detectedBursts: bursts.length,
       opportunities: this.totalOpportunities,
       uptimeSec,
     };
   }
 
   private buildPnlSeries(): PnlPoint[] {
+    const isPaper = this.mode === 'paper';
     const resolved = this.trades
-      .filter((trade) => trade.status === 'confirmed' || trade.status === 'reverted')
+      .filter((trade) =>
+        isPaper
+          ? trade.status === 'simulated' || trade.status === 'reverted'
+          : trade.status === 'confirmed' || trade.status === 'reverted',
+      )
       .slice()
       .sort((a, b) => a.createdAt - b.createdAt);
 
     if (resolved.length === 0) return [];
 
-    const points: PnlPoint[] = [{ t: resolved[0]!.createdAt - 60_000, pnl: 0 }];
+    const points: PnlPoint[] = [{ t: resolved[0]!.createdAt - 60_000, pnl: 0, status: 'start' }];
     let cumulative = 0;
     for (const trade of resolved) {
-      cumulative +=
-        (trade.status === 'confirmed' ? trade.profitUsd : 0) - trade.gasCostUsd;
-      points.push({ t: trade.createdAt, pnl: cumulative });
+      const isWin = isPaper ? trade.status === 'simulated' : trade.status === 'confirmed';
+      const deltaUsd = (isWin ? trade.profitUsd : 0) - trade.gasCostUsd;
+      cumulative += deltaUsd;
+      points.push({
+        t: trade.createdAt,
+        pnl: cumulative,
+        deltaUsd,
+        gasUsd: trade.gasCostUsd,
+        pair: trade.pair,
+        status: trade.status,
+      });
+    }
+    return points;
+  }
+
+  private buildPotentialPnlSeries(): PnlPoint[] {
+    const bursts = this.collectBursts();
+    if (bursts.length === 0) return [];
+
+    const points: PnlPoint[] = [{ t: bursts[0]!.opp.createdAt - 60_000, pnl: 0, status: 'start' }];
+    let cumulative = 0;
+    for (const burst of bursts) {
+      cumulative += burst.netUsd;
+      points.push({
+        t: burst.opp.createdAt,
+        pnl: cumulative,
+        deltaUsd: burst.netUsd,
+        gasUsd: burst.opp.gasCostUsd,
+        pair: burst.opp.pair,
+        status: burst.opp.status,
+      });
     }
     return points;
   }
@@ -603,6 +690,7 @@ export class Store {
           totalTrades: this.totalTrades,
           stats: this.buildStats(0),
           pnlSeries: this.buildPnlSeries(),
+          potentialPnlSeries: this.buildPotentialPnlSeries(),
           updatedAt: Date.now(),
         };
         await redis.set(this.redisKey(), JSON.stringify(snapshot), {

@@ -33,6 +33,11 @@ export const BASE_ADDRESSES = {
   well: '0xA88594D404727625A9437C3f886C7643872296AE',
   morphoToken: '0xBAa5CC21fd487B8Fcc2F632f3F4E8D37262a0842',
   link: '0x88Fb150BDc53A65fe94Dea0c9BA0a6dAf8C6e196',
+  aixbt: '0x4F9Fd6Be4a90f2620860d680c0d4d5Fb53d1A825',
+  kaito: '0x98d0baa52b2D063E780DE12F615f963Fe8537553',
+  zora: '0x1111111111166b7FE7bd91427724B487980aFc69',
+  clanker: '0x1bc0c42215582d5A085795f4baDbaC3ff36d1Bcb',
+  uni: '0xc3De830EA07524a0761646a6a4e4be0e114a3C83',
   aavePool: '0xA238Dd80C259a72e81d7e4664a9801593F98d1c5',
   morpho: '0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb',
   balancerVault: '0xBA12222222228d8Ba445958a75a0704d566BF2C8',
@@ -128,6 +133,31 @@ export const BASE_TOKENS = {
   LINK: {
     address: BASE_ADDRESSES.link,
     symbol: 'LINK',
+    decimals: 18,
+  },
+  AIXBT: {
+    address: BASE_ADDRESSES.aixbt,
+    symbol: 'AIXBT',
+    decimals: 18,
+  },
+  KAITO: {
+    address: BASE_ADDRESSES.kaito,
+    symbol: 'KAITO',
+    decimals: 18,
+  },
+  ZORA: {
+    address: BASE_ADDRESSES.zora,
+    symbol: 'ZORA',
+    decimals: 18,
+  },
+  CLANKER: {
+    address: BASE_ADDRESSES.clanker,
+    symbol: 'CLANKER',
+    decimals: 18,
+  },
+  UNI: {
+    address: BASE_ADDRESSES.uni,
+    symbol: 'UNI',
     decimals: 18,
   },
 } as const satisfies Record<string, TokenInfo>;
@@ -270,6 +300,46 @@ export const WETH_LINK_PAIR: PairTarget = {
   univ3FeeTiers: [3000, 10000],
 };
 
+export const WETH_AIXBT_PAIR: PairTarget = {
+  id: 'weth-aixbt',
+  label: 'WETH/AIXBT',
+  base: 'WETH',
+  quote: 'AIXBT',
+  univ3FeeTiers: [500, 3000, 10000],
+};
+
+export const WETH_KAITO_PAIR: PairTarget = {
+  id: 'weth-kaito',
+  label: 'WETH/KAITO',
+  base: 'WETH',
+  quote: 'KAITO',
+  univ3FeeTiers: [500, 3000, 10000],
+};
+
+export const WETH_ZORA_PAIR: PairTarget = {
+  id: 'weth-zora',
+  label: 'WETH/ZORA',
+  base: 'WETH',
+  quote: 'ZORA',
+  univ3FeeTiers: [500, 3000, 10000],
+};
+
+export const WETH_CLANKER_PAIR: PairTarget = {
+  id: 'weth-clanker',
+  label: 'WETH/CLANKER',
+  base: 'WETH',
+  quote: 'CLANKER',
+  univ3FeeTiers: [500, 3000, 10000],
+};
+
+export const WETH_UNI_PAIR: PairTarget = {
+  id: 'weth-uni',
+  label: 'WETH/UNI',
+  base: 'WETH',
+  quote: 'UNI',
+  univ3FeeTiers: [500, 3000, 10000],
+};
+
 export const POOL_TARGETS: PairTarget[] = [
   WETH_USDC_PAIR,
   CBBTC_USDC_PAIR,
@@ -286,6 +356,11 @@ export const POOL_TARGETS: PairTarget[] = [
   WETH_WELL_PAIR,
   WETH_MORPHO_PAIR,
   WETH_LINK_PAIR,
+  WETH_AIXBT_PAIR,
+  WETH_KAITO_PAIR,
+  WETH_ZORA_PAIR,
+  WETH_CLANKER_PAIR,
+  WETH_UNI_PAIR,
 ];
 
 export const DEFAULT_PAIR_ID = WETH_USDC_PAIR.id;

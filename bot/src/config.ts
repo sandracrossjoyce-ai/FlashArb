@@ -32,6 +32,7 @@ export interface BotConfig {
     scanIntervalMs: number;
     minScanIntervalMs: number;
     localQuotesOnly: boolean;
+    maxExecutionsPerScan: number;
     cooldownMs: number;
     dailyLossLimitUsd: number;
     preferredProvider: ProviderName;
@@ -232,6 +233,10 @@ export function loadConfig(): BotConfig {
       scanIntervalMs: Math.max(1_000, int('SCAN_INTERVAL_MS', 4_000)),
       minScanIntervalMs: Math.max(0, int('SCAN_MIN_INTERVAL_MS', 0)),
       localQuotesOnly: bool('LOCAL_QUOTES_ONLY', false),
+      maxExecutionsPerScan: Math.min(
+        5,
+        Math.max(1, int('MAX_EXECUTIONS_PER_SCAN', mode === 'live' ? 1 : 3)),
+      ),
       cooldownMs: Math.max(1, int('COOLDOWN_SECONDS', 20)) * 1_000,
       dailyLossLimitUsd: num('DAILY_LOSS_LIMIT_USD', 25),
       preferredProvider: preferred as ProviderName,

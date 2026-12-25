@@ -114,7 +114,7 @@ export class ExecutionService {
         provider: opportunity.provider,
         loanAmountUsd: opportunity.loanAmountUsd,
         profitUsd: opportunity.expectedProfitUsd,
-        gasCostUsd: 0,
+        gasCostUsd: opportunity.gasCostUsd,
         status: 'simulated',
       };
       this.store.recordTrade(trade);

@@ -675,39 +675,94 @@ code {
 .chart {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
   flex: 1;
+}
+
+.chart-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
 }
 
 .chart-caption {
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
   font-size: 13px;
 }
 
-.chart-caption > span:first-child {
-  font-size: 20px;
-  font-weight: 700;
+.chart-metric {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.chart-metric-val {
+  font-family: var(--font-display);
+  font-size: 19px;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
+}
+
+.chart-violet {
+  color: var(--color-violet);
+}
+
+.chart-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  display: inline-block;
+  align-self: center;
+}
+
+.chart-dot-verified {
+  background: var(--positive);
+}
+
+.chart-dot-potential {
+  background: var(--color-violet);
+}
+
+.chart-canvas-wrap {
+  position: relative;
+  width: 100%;
 }
 
 .chart svg {
   width: 100%;
-  height: 180px;
+  height: 220px;
   display: block;
   overflow: visible;
+  cursor: crosshair;
+}
+
+.chart-grid-line {
+  stroke: var(--line);
+  stroke-width: 1;
+  stroke-dasharray: 2 4;
+}
+
+.chart-y-label {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
 }
 
 .chart-zero {
   stroke: var(--line-strong);
-  stroke-dasharray: 3 4;
+  stroke-dasharray: 4 4;
   stroke-width: 1;
 }
 
 .chart-line {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 2.2;
   stroke-linejoin: round;
   stroke-linecap: round;
 }
@@ -720,9 +775,95 @@ code {
   stroke: var(--negative);
 }
 
+.chart-line-potential {
+  stroke: var(--color-violet);
+  stroke-dasharray: 5 3;
+}
+
+.chart-crosshair {
+  stroke: var(--line-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.chart-focus-dot {
+  stroke: var(--bg);
+  stroke-width: 2;
+}
+
+.chart-focus-verified {
+  fill: var(--positive);
+}
+
+.chart-focus-potential {
+  fill: var(--color-violet);
+}
+
+.chart-tooltip {
+  position: absolute;
+  top: 8px;
+  z-index: 5;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 220px;
+  max-width: 270px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: rgba(17, 17, 17, 0.96);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55);
+  font-size: 12px;
+}
+
+.chart-tooltip-right {
+  right: 12px;
+}
+
+.chart-tooltip-left {
+  left: 62px;
+}
+
+.chart-tooltip-block {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.chart-tooltip-block + .chart-tooltip-block {
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.chart-tooltip-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.chart-tooltip-head strong {
+  color: var(--text-strong);
+}
+
+.chart-tooltip-head .mono {
+  margin-left: auto;
+  font-size: 10.5px;
+}
+
+.chart-tooltip-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+}
+
 .chart-axis {
   display: flex;
   justify-content: space-between;
+  padding-left: 54px;
   font-size: 11px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;

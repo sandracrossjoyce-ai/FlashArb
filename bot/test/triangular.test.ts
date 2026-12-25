@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Address } from 'viem';
 import { BASE_ADDRESSES, BASE_TOKENS, SWAP_KIND, type TokenInfo } from '@fla/shared';
+import { selectDisjointOpportunities } from '../src/engine';
 import { buildArbPlan } from '../src/core/planner';
 import { detectTriangularOpportunities } from '../src/core/triangular';
 import type { PoolState, QuoteV3Fn } from '../src/core/types';
@@ -153,5 +154,45 @@ describe('detectTriangularOpportunities', () => {
 
     expect(opportunities).toHaveLength(0);
     expect(observed).toBeGreaterThan(0);
+  });
+
+  it('detects USDC-borrowed 3-hop loops when usdcProviderLiquidity is supplied', async () => {
+    const wethUsdc = makeV2Pool('1', WETH, USDC, 1_000n * 10n ** 18n, 2_000_000n * 10n ** 6n, 'univ2');
+    const cbBtcWeth = makeV2Pool('2', CBBTC, WETH, 100n * 10n ** 8n, 3_000n * 10n ** 18n, 'aerodrome');
+    const cbBtcUsdc = makeV2Pool('3', CBBTC, USDC, 100n * 10n ** 8n, 6_600_000n * 10n ** 6n, 'univ2');
+
+    const quoteFn: QuoteV3Fn = async (pool, tokenIn, tokenOut, amountIn) =>
+      quotePoolLocal(pool, tokenIn, tokenOut, amountIn) ?? 0n;
+
+    const opportunities = await detectTriangularOpportunities({
+      weth: WETH,
+      usdc: USDC,
+      intermediates: [CBBTC],
+      pools: [wethUsdc, cbBtcWeth, cbBtcUsdc],
+      wethPriceUsd: 2_000,
+      maxLoanUsd: 5_000,
+      minProfitUsd: 1,
+      gasCostUsd: 0.05,
+      preferredProvider: 'morpho',
+      // Force WETH liquidity to 0 so only USDC-borrowed triangles qualify
+      providerLiquidity: { balancer: 0n, morpho: 0n, aave: 0n },
+      usdcProviderLiquidity: { balancer: 0n, morpho: 50_000n * 10n ** 6n, aave: 0n },
+      blockNumber: 1n,
+      quoteFn,
+    });
+
+    expect(opportunities.length).toBeGreaterThan(0);
+    const best = opportunities[0]!;
+    expect(best.loanToken).toBe('USDC');
+    expect(best.legs[0]!.tokenIn).toBe(USDC.address);
+    expect(best.legs[2]!.tokenOut).toBe(USDC.address);
+    expect(best.expectedProfitUsd).toBeGreaterThan(50);
+
+    // Verify disjoint multi-route selection picks non-overlapping pool sets only
+    const fakeA = { ...best, id: 'a', legs: [{ ...best.legs[0]!, poolId: 'p1' }, { ...best.legs[1]!, poolId: 'p2' }] };
+    const fakeOverlap = { ...best, id: 'b', legs: [{ ...best.legs[0]!, poolId: 'p2' }, { ...best.legs[1]!, poolId: 'p3' }] };
+    const fakeDisjoint = { ...best, id: 'c', legs: [{ ...best.legs[0]!, poolId: 'p4' }, { ...best.legs[1]!, poolId: 'p5' }] };
+    const picked = selectDisjointOpportunities([fakeA, fakeOverlap, fakeDisjoint], 3);
+    expect(picked.map((o) => o.id)).toEqual(['a', 'c']);
   });
 });

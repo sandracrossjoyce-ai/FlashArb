@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { PROVIDER_FEE_BPS, type Opportunity, type ProviderName, type TokenInfo } from '@fla/shared';
 import { selectFlashProvider, type ProviderLiquidity } from '../chain/liquidity';
-import { BPS, ceilDiv } from './amm';
+import { BPS, ceilDiv, priceFromSqrtPriceX96 } from './amm';
 import type { PairConfig, PoolState, QuoteEvaluation, QuoteV3Fn } from './types';
 import { candidateLoanSizes, isConcentratedPool, isPoolActive } from './v3';
 
@@ -187,23 +187,77 @@ function toOpportunity(input: DetectInput, candidate: Candidate): Opportunity {
   };
 }
 
+function spotPriceForPool(pool: PoolState, base: TokenInfo, quote: TokenInfo): number {
+  if (!pool.sqrtPriceX96 || pool.sqrtPriceX96 <= 0n) return 0;
+  const baseIsToken0 = pool.token0.toLowerCase() === base.address.toLowerCase();
+  const decimals0 = baseIsToken0 ? base.decimals : quote.decimals;
+  const decimals1 = baseIsToken0 ? quote.decimals : base.decimals;
+  const token1PerToken0 = priceFromSqrtPriceX96(pool.sqrtPriceX96, decimals0, decimals1);
+  if (!Number.isFinite(token1PerToken0) || token1PerToken0 <= 0) return 0;
+  return baseIsToken0 ? token1PerToken0 : 1 / token1PerToken0;
+}
+
+/**
+ * Keep top concentrated pools by liquidity AND the pools whose current spot
+ * price deviates most from the pair median so lagging 0.30%/1.00% pools are
+ * never silently discarded before quoting (zero extra RPC calls).
+ */
+function selectConcentratedPools(
+  pools: PoolState[],
+  base: TokenInfo,
+  quote: TokenInfo,
+  topByLiquidity = 5,
+  topByDivergence = 4,
+): PoolState[] {
+  const sortedByLiq = pools.slice().sort((a, b) => {
+    const left = a.liquidity ?? 0n;
+    const right = b.liquidity ?? 0n;
+    return left < right ? 1 : left > right ? -1 : 0;
+  });
+
+  if (sortedByLiq.length <= topByLiquidity + topByDivergence) {
+    return sortedByLiq;
+  }
+
+  const chosen = new Map<string, PoolState>();
+  for (const pool of sortedByLiq.slice(0, topByLiquidity)) {
+    chosen.set(pool.id, pool);
+  }
+
+  const priced = sortedByLiq
+    .map((pool) => ({ pool, spot: spotPriceForPool(pool, base, quote) }))
+    .filter((entry) => entry.spot > 0);
+
+  if (priced.length > 0) {
+    const spots = priced.map((entry) => entry.spot).sort((a, b) => a - b);
+    const median = spots[Math.floor(spots.length / 2)]!;
+    const byDivergence = priced
+      .filter((entry) => !chosen.has(entry.pool.id))
+      .sort(
+        (a, b) =>
+          Math.abs(b.spot - median) / median - Math.abs(a.spot - median) / median,
+      );
+    for (const entry of byDivergence.slice(0, topByDivergence)) {
+      chosen.set(entry.pool.id, entry.pool);
+    }
+  }
+
+  return [...chosen.values()];
+}
+
 /**
  * Two-pool, two-swap detector. Candidate sizes are quoted in parallel, then the
- * best size is refined with four nearby sizes. A production deployment should
- * move this to local tick math + an in-process EVM to avoid RPC quoting.
+ * best size is refined with four nearby sizes.
  */
 export async function detectOpportunities(input: DetectInput): Promise<Opportunity[]> {
   const pairPools = input.pools.filter(
     (pool) => pool.pairId === input.pair.id && isPoolActive(pool),
   );
-  const v3Pools = pairPools
-    .filter((pool) => isConcentratedPool(pool.kind))
-    .sort((a, b) => {
-      const left = a.liquidity ?? 0n;
-      const right = b.liquidity ?? 0n;
-      return left < right ? 1 : left > right ? -1 : 0;
-    })
-    .slice(0, 6);
+  const v3Pools = selectConcentratedPools(
+    pairPools.filter((pool) => isConcentratedPool(pool.kind)),
+    input.base,
+    input.quote,
+  );
   const nonV3Pools = pairPools.filter((pool) => !isConcentratedPool(pool.kind));
   const pools = [...v3Pools, ...nonV3Pools];
 

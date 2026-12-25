@@ -78,4 +78,51 @@ describe('BlockSource', () => {
     vi.advanceTimersByTime(2_000);
     expect(blocks).toHaveLength(4);
   });
+
+  it('automatically reconnects WebSocket after backoff when fallback occurs', () => {
+    vi.useFakeTimers();
+
+    let emitBlock: ((block: { number: bigint }) => void) | undefined;
+    let emitError: ((error: Error) => void) | undefined;
+    let watchCalls = 0;
+
+    const wsClient = {
+      watchBlocks: (params: {
+        onBlock: (block: { number: bigint }) => void;
+        onError: (error: Error) => void;
+      }) => {
+        watchCalls++;
+        emitBlock = params.onBlock;
+        emitError = params.onError;
+        return vi.fn();
+      },
+    } as unknown as BotWsClient;
+
+    const modes: string[] = [];
+    const blocks: Array<bigint | undefined> = [];
+
+    const source = new BlockSource({
+      wsClient,
+      pollIntervalMs: 2_000,
+      reconnectDelayMs: 5_000,
+      onBlock: (blockNumber) => blocks.push(blockNumber),
+      onModeChange: (mode) => modes.push(mode),
+    });
+
+    source.start();
+    expect(modes).toEqual(['websocket']);
+
+    emitError!(new Error('transient disconnect'));
+    expect(modes).toEqual(['websocket', 'poll']);
+
+    // Polling runs while disconnected, then WS automatically reconnects at 5s.
+    vi.advanceTimersByTime(5_000);
+    expect(watchCalls).toBe(2);
+    expect(modes).toEqual(['websocket', 'poll', 'websocket']);
+
+    emitBlock!({ number: 200n });
+    expect(blocks).toContain(200n);
+
+    source.stop();
+  });
 });

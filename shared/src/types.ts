@@ -109,12 +109,17 @@ export interface Trade {
 export interface Stats {
   totalTrades: number;
   confirmed: number;
+  simulated: number;
   reverted: number;
   winRate: number;
   totalProfitUsd: number;
   totalGasUsd: number;
   netProfitUsd: number;
   todayProfitUsd: number;
+  /** Best-1-per-scan-burst detected net potential (de-duplicated across overlapping routes). */
+  detectedPotentialUsd: number;
+  todayDetectedPotentialUsd: number;
+  detectedBursts: number;
   opportunities: number;
   uptimeSec: number;
 }
@@ -149,6 +154,10 @@ export interface BotStatus {
 export interface PnlPoint {
   t: number;
   pnl: number;
+  deltaUsd?: number;
+  gasUsd?: number;
+  pair?: string;
+  status?: string;
 }
 
 export interface PoolMarketSnapshot {
@@ -261,6 +270,8 @@ export interface DashboardData {
   opportunities: Opportunity[];
   trades: Trade[];
   pnlSeries: PnlPoint[];
+  /** Cumulative curve of best-1-per-scan-burst detected net potential. */
+  potentialPnlSeries?: PnlPoint[];
   markets?: PairSpreadSnapshot[];
   pools?: PoolMarketSnapshot[];
   topRoutes?: RouteBreakdownSnapshot[];

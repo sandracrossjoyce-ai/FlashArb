@@ -65,6 +65,30 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300);
 }
 
+/**
+ * Pick up to `limit` highest-profit opportunities that do not share any poolId
+ * so independent pairs profitable in the same block can each be verified
+ * without double-counting overlapping liquidity.
+ */
+export function selectDisjointOpportunities(
+  ordered: Opportunity[],
+  limit: number,
+): Opportunity[] {
+  const max = Math.max(1, Math.trunc(limit));
+  const selected: Opportunity[] = [];
+  const usedPools = new Set<string>();
+
+  for (const opportunity of ordered) {
+    if (selected.length >= max) break;
+    const poolIds = opportunity.legs.map((leg) => leg.poolId.toLowerCase());
+    if (poolIds.some((id) => usedPools.has(id))) continue;
+    selected.push(opportunity);
+    for (const id of poolIds) usedPools.add(id);
+  }
+
+  return selected;
+}
+
 interface ScanContext {
   pair: PairTarget;
   base: TokenInfo;
@@ -571,11 +595,14 @@ export class ArbEngine {
         throw new Error('No configured pair has two quotable pools and a USD price');
       }
 
-      await this.flashLiquidity.refresh(
-        publicClient,
-        contexts.map((context) => context.base),
-        block,
-      );
+      const flashTokens = new Map<string, TokenInfo>();
+      for (const context of contexts) {
+        flashTokens.set(context.base.address.toLowerCase(), context.base);
+      }
+      if (this.config.tokens.USDC) {
+        flashTokens.set(this.config.tokens.USDC.address.toLowerCase(), this.config.tokens.USDC);
+      }
+      await this.flashLiquidity.refresh(publicClient, [...flashTokens.values()], block);
 
       const ethPriceUsd = await this.resolveEthPrice(publicClient, contexts, block);
       const reference =
@@ -692,6 +719,7 @@ export class ArbEngine {
         }
         const intermediates = [...intermediateByAddr.values()];
         const wethLiquidity = this.flashLiquidity.get(wethContext.base.address);
+        const usdcLiquidity = this.flashLiquidity.get(wethContext.quote.address);
         const triangular = await detectTriangularOpportunities({
           weth: wethContext.base,
           usdc: wethContext.quote,
@@ -703,6 +731,7 @@ export class ArbEngine {
           gasCostUsd: this.config.strategy.gasCostUsd,
           preferredProvider: this.config.strategy.preferredProvider,
           ...(wethLiquidity ? { providerLiquidity: wethLiquidity } : {}),
+          ...(usdcLiquidity ? { usdcProviderLiquidity: usdcLiquidity } : {}),
           blockNumber: block,
           maxCandidates: this.config.ai.maxCandidates,
           quoteFn,
@@ -710,10 +739,20 @@ export class ArbEngine {
             topRoutes.push(...triRoutes);
           },
         });
-        const triContext: ScanContext = { ...wethContext, pools: this.pools };
+        const wethTriContext: ScanContext = { ...wethContext, pools: this.pools };
+        const usdcTriContext: ScanContext = {
+          pair: wethContext.pair,
+          base: wethContext.quote,
+          quote: wethContext.base,
+          pools: this.pools,
+          basePriceUsd: 1,
+        };
         for (const opportunity of triangular) {
           opportunities.push(opportunity);
-          contextById.set(opportunity.id, triContext);
+          contextById.set(
+            opportunity.id,
+            opportunity.loanToken === wethContext.quote.symbol ? usdcTriContext : wethTriContext,
+          );
         }
       }
 
@@ -807,9 +846,15 @@ export class ArbEngine {
       const baseline = opportunities[0];
       // Shadow mode never changes selection. Enforce mode can only reject a
       // candidate or fall through to the next one; it cannot loosen any gate.
-      const selected = this.aiScorer.enforcing
-        ? opportunities.find((opportunity) => opportunity.ai?.decision === 'take')
-        : baseline;
+      const eligible = this.aiScorer.enforcing
+        ? opportunities.filter((opportunity) => opportunity.ai?.decision === 'take')
+        : opportunities;
+      const selectedList = selectDisjointOpportunities(
+        eligible,
+        this.config.strategy.maxExecutionsPerScan,
+      );
+      const selectedIds = new Set(selectedList.map((item) => item.id));
+      const selected = selectedList[0];
 
       if (this.aiDataset) {
         for (const opportunity of persistenceSample(
@@ -829,7 +874,7 @@ export class ArbEngine {
         }
 
         for (const opportunity of opportunities) {
-          const isSelected = selected?.id === opportunity.id;
+          const isSelected = selectedIds.has(opportunity.id);
           const score = opportunity.ai;
           const label: AiLabelsV1 = {
             schemaVersion: 1,
@@ -857,7 +902,9 @@ export class ArbEngine {
         }
       }
 
-      if (selected) this.persistence.markSelected(selected.id);
+      for (const item of selectedList) {
+        this.persistence.markSelected(item.id);
+      }
       if (baseline && selected?.id !== baseline.id && this.aiScorer.enforcing) {
         this.store.updateOpportunity(baseline.id, {
           status: 'skipped',
@@ -865,11 +912,11 @@ export class ArbEngine {
         });
       }
 
-      if (selected) {
-        const context = contextById.get(selected.id);
+      for (const item of selectedList) {
+        const context = contextById.get(item.id);
         await this.maybeExecute(
-          selected,
-          planFor(selected),
+          item,
+          planFor(item),
           context?.basePriceUsd ?? this.lastPriceUsd,
           ethPriceUsd,
         );

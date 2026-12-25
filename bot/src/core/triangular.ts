@@ -8,7 +8,7 @@ import {
   type TokenInfo,
 } from '@fla/shared';
 import { selectFlashProvider, type ProviderLiquidity } from '../chain/liquidity';
-import { BPS, ceilDiv } from './amm';
+import { BPS, ceilDiv, priceFromSqrtPriceX96 } from './amm';
 import type { PoolState, QuoteV3Fn } from './types';
 import { candidateLoanSizes, isConcentratedPool, isPoolActive, poolHasTokens } from './v3';
 
@@ -22,7 +22,10 @@ export interface TriangularDetectInput {
   minProfitUsd: number;
   gasCostUsd: number;
   preferredProvider: ProviderName;
+  /** Flash-loan liquidity for WETH (used on WETH-borrowed triangles). */
   providerLiquidity?: ProviderLiquidity;
+  /** Optional flash-loan liquidity for USDC (enables USDC-borrowed 3-hop triangles). */
+  usdcProviderLiquidity?: ProviderLiquidity;
   blockNumber: bigint;
   maxCandidates?: number;
   quoteFn: QuoteV3Fn;
@@ -48,6 +51,8 @@ interface TriEvaluation {
 
 interface TriCandidate extends TriEvaluation {
   pairLabel: string;
+  loanToken: TokenInfo;
+  loanPriceUsd: number;
   hops: [HopSpec, HopSpec, HopSpec];
 }
 
@@ -63,20 +68,53 @@ function memoizeQuoteFn(quoteFn: QuoteV3Fn): QuoteV3Fn {
   };
 }
 
+function edgeSpotPrice(pool: PoolState, tokenA: TokenInfo, tokenB: TokenInfo): number {
+  if (!pool.sqrtPriceX96 || pool.sqrtPriceX96 <= 0n) return 0;
+  const aIsToken0 = pool.token0.toLowerCase() === tokenA.address.toLowerCase();
+  const decimals0 = aIsToken0 ? tokenA.decimals : tokenB.decimals;
+  const decimals1 = aIsToken0 ? tokenB.decimals : tokenA.decimals;
+  const p = priceFromSqrtPriceX96(pool.sqrtPriceX96, decimals0, decimals1);
+  if (!Number.isFinite(p) || p <= 0) return 0;
+  return aIsToken0 ? p : 1 / p;
+}
+
 function selectEdgePools(pools: PoolState[], tokenA: TokenInfo, tokenB: TokenInfo): PoolState[] {
   const matching = pools.filter(
     (pool) => isPoolActive(pool) && poolHasTokens(pool, tokenA.address, tokenB.address),
   );
-  const v3 = matching
+  const sortedV3 = matching
     .filter((pool) => isConcentratedPool(pool.kind))
     .sort((a, b) => {
       const left = a.liquidity ?? 0n;
       const right = b.liquidity ?? 0n;
       return left < right ? 1 : left > right ? -1 : 0;
-    })
-    .slice(0, 3);
-  const nonV3 = matching.filter((pool) => !isConcentratedPool(pool.kind)).slice(0, 1);
-  return [...v3, ...nonV3];
+    });
+
+  const chosenV3 = new Map<string, PoolState>();
+  for (const pool of sortedV3.slice(0, 3)) {
+    chosenV3.set(pool.id, pool);
+  }
+  if (sortedV3.length > 3) {
+    const priced = sortedV3
+      .map((pool) => ({ pool, spot: edgeSpotPrice(pool, tokenA, tokenB) }))
+      .filter((entry) => entry.spot > 0);
+    if (priced.length > 0) {
+      const spots = priced.map((e) => e.spot).sort((a, b) => a - b);
+      const median = spots[Math.floor(spots.length / 2)]!;
+      const outliers = priced
+        .filter((e) => !chosenV3.has(e.pool.id))
+        .sort(
+          (a, b) =>
+            Math.abs(b.spot - median) / median - Math.abs(a.spot - median) / median,
+        );
+      for (const entry of outliers.slice(0, 1)) {
+        chosenV3.set(entry.pool.id, entry.pool);
+      }
+    }
+  }
+
+  const nonV3 = matching.filter((pool) => !isConcentratedPool(pool.kind)).slice(0, 2);
+  return [...chosenV3.values(), ...nonV3];
 }
 
 async function evaluateTriangle(
@@ -84,13 +122,16 @@ async function evaluateTriangle(
   quoteFn: QuoteV3Fn,
   hops: [HopSpec, HopSpec, HopSpec],
   amountIn: bigint,
+  loanToken: TokenInfo,
+  loanPriceUsd: number,
+  liquidity?: ProviderLiquidity,
 ): Promise<TriEvaluation | null> {
   if (amountIn <= 0n) return null;
 
   const provider = selectFlashProvider(
     amountIn,
     input.preferredProvider,
-    input.providerLiquidity,
+    liquidity,
   );
   if (!provider) return null;
 
@@ -125,7 +166,7 @@ async function evaluateTriangle(
     const flashFee = ceilDiv(amountIn * BigInt(PROVIDER_FEE_BPS[provider]), BPS);
     const owed = amountIn + flashFee;
     const netProfit = out3 - owed;
-    const netProfitUsd = (Number(netProfit) / 10 ** input.weth.decimals) * input.wethPriceUsd;
+    const netProfitUsd = (Number(netProfit) / 10 ** loanToken.decimals) * loanPriceUsd;
     const spreadBps = (Number(out3) / Number(amountIn) - 1) * 10_000;
 
     return {
@@ -172,10 +213,10 @@ function toOpportunity(input: TriangularDetectInput, candidate: TriCandidate): O
     buyVenue: h0.pool.label,
     sellVenue: h2.pool.label,
     provider: candidate.provider,
-    loanToken: input.weth.symbol,
+    loanToken: candidate.loanToken.symbol,
     loanAmount: candidate.amountIn.toString(),
     loanAmountUsd:
-      (Number(candidate.amountIn) / 10 ** input.weth.decimals) * input.wethPriceUsd,
+      (Number(candidate.amountIn) / 10 ** candidate.loanToken.decimals) * candidate.loanPriceUsd,
     expectedProfit: candidate.netProfit.toString(),
     expectedProfitUsd: candidate.netProfitUsd,
     spreadBps: candidate.spreadBps,
@@ -190,9 +231,10 @@ function toOpportunity(input: TriangularDetectInput, candidate: TriCandidate): O
 }
 
 /**
- * 3-hop triangular arbitrage detector: borrows WETH, cycles through
- * `WETH → mid → USDC → WETH` and `WETH → USDC → mid → WETH` across Uniswap V3,
- * Sushi V2, and Aerodrome pools, and repays WETH atomically.
+ * 3-hop triangular arbitrage detector: scans both WETH-borrowed cycles
+ * (`WETH → mid → USDC → WETH`, `WETH → USDC → mid → WETH`) and USDC-borrowed
+ * cycles (`USDC → mid → WETH → USDC`, `USDC → WETH → mid → USDC`) across all
+ * discovered DEX venues.
  */
 export async function detectTriangularOpportunities(
   input: TriangularDetectInput,
@@ -202,15 +244,24 @@ export async function detectTriangularOpportunities(
   const wethUsdcPools = selectEdgePools(input.pools, input.weth, input.usdc);
   if (wethUsdcPools.length === 0) return [];
 
-  const sizes = candidateLoanSizes(
+  const wethSizes = candidateLoanSizes(
     input.maxLoanUsd,
     input.wethPriceUsd,
     input.weth.decimals,
   );
-  if (sizes.length === 0) return [];
+  const usdcSizes = candidateLoanSizes(input.maxLoanUsd, 1, input.usdc.decimals);
+  if (wethSizes.length === 0 && usdcSizes.length === 0) return [];
 
   const quoteFn = memoizeQuoteFn(input.quoteFn);
-  const routes: Array<{ pairLabel: string; hops: [HopSpec, HopSpec, HopSpec] }> = [];
+  interface TriRouteSpec {
+    pairLabel: string;
+    loanToken: TokenInfo;
+    loanPriceUsd: number;
+    sizes: bigint[];
+    liquidity?: ProviderLiquidity;
+    hops: [HopSpec, HopSpec, HopSpec];
+  }
+  const routes: TriRouteSpec[] = [];
 
   for (const mid of input.intermediates) {
     if (
@@ -224,29 +275,69 @@ export async function detectTriangularOpportunities(
     const midUsdcPools = selectEdgePools(input.pools, mid, input.usdc);
     if (midWethPools.length === 0 || midUsdcPools.length === 0) continue;
 
-    const pairLabel = `${input.weth.symbol}↔${mid.symbol}↔${input.usdc.symbol}`;
+    const wethPairLabel = `${input.weth.symbol}↔${mid.symbol}↔${input.usdc.symbol}`;
+    const usdcPairLabel = `${input.usdc.symbol}↔${mid.symbol}↔${input.weth.symbol}`;
 
     for (const mw of midWethPools) {
       for (const mu of midUsdcPools) {
         for (const wu of wethUsdcPools) {
-          // Clockwise: WETH -> mid -> USDC -> WETH
-          routes.push({
-            pairLabel,
-            hops: [
-              { pool: mw, tokenIn: input.weth, tokenOut: mid },
-              { pool: mu, tokenIn: mid, tokenOut: input.usdc },
-              { pool: wu, tokenIn: input.usdc, tokenOut: input.weth },
-            ],
-          });
-          // Counter-clockwise: WETH -> USDC -> mid -> WETH
-          routes.push({
-            pairLabel,
-            hops: [
-              { pool: wu, tokenIn: input.weth, tokenOut: input.usdc },
-              { pool: mu, tokenIn: input.usdc, tokenOut: mid },
-              { pool: mw, tokenIn: mid, tokenOut: input.weth },
-            ],
-          });
+          if (wethSizes.length > 0) {
+            // Clockwise: WETH -> mid -> USDC -> WETH
+            routes.push({
+              pairLabel: wethPairLabel,
+              loanToken: input.weth,
+              loanPriceUsd: input.wethPriceUsd,
+              sizes: wethSizes,
+              ...(input.providerLiquidity ? { liquidity: input.providerLiquidity } : {}),
+              hops: [
+                { pool: mw, tokenIn: input.weth, tokenOut: mid },
+                { pool: mu, tokenIn: mid, tokenOut: input.usdc },
+                { pool: wu, tokenIn: input.usdc, tokenOut: input.weth },
+              ],
+            });
+            // Counter-clockwise: WETH -> USDC -> mid -> WETH
+            routes.push({
+              pairLabel: wethPairLabel,
+              loanToken: input.weth,
+              loanPriceUsd: input.wethPriceUsd,
+              sizes: wethSizes,
+              ...(input.providerLiquidity ? { liquidity: input.providerLiquidity } : {}),
+              hops: [
+                { pool: wu, tokenIn: input.weth, tokenOut: input.usdc },
+                { pool: mu, tokenIn: input.usdc, tokenOut: mid },
+                { pool: mw, tokenIn: mid, tokenOut: input.weth },
+              ],
+            });
+          }
+
+          if (usdcSizes.length > 0 && input.usdcProviderLiquidity !== undefined) {
+            // Clockwise USDC-borrowed: USDC -> mid -> WETH -> USDC
+            routes.push({
+              pairLabel: usdcPairLabel,
+              loanToken: input.usdc,
+              loanPriceUsd: 1,
+              sizes: usdcSizes,
+              liquidity: input.usdcProviderLiquidity,
+              hops: [
+                { pool: mu, tokenIn: input.usdc, tokenOut: mid },
+                { pool: mw, tokenIn: mid, tokenOut: input.weth },
+                { pool: wu, tokenIn: input.weth, tokenOut: input.usdc },
+              ],
+            });
+            // Counter-clockwise USDC-borrowed: USDC -> WETH -> mid -> USDC
+            routes.push({
+              pairLabel: usdcPairLabel,
+              loanToken: input.usdc,
+              loanPriceUsd: 1,
+              sizes: usdcSizes,
+              liquidity: input.usdcProviderLiquidity,
+              hops: [
+                { pool: wu, tokenIn: input.usdc, tokenOut: input.weth },
+                { pool: mw, tokenIn: input.weth, tokenOut: mid },
+                { pool: mu, tokenIn: mid, tokenOut: input.usdc },
+              ],
+            });
+          }
         }
       }
     }
@@ -263,7 +354,17 @@ export async function detectTriangularOpportunities(
     while (cursor < routes.length) {
       const route = routes[cursor++]!;
       const evaluations = await Promise.all(
-        sizes.map((size) => evaluateTriangle(input, quoteFn, route.hops, size)),
+        route.sizes.map((size) =>
+          evaluateTriangle(
+            input,
+            quoteFn,
+            route.hops,
+            size,
+            route.loanToken,
+            route.loanPriceUsd,
+            route.liquidity,
+          ),
+        ),
       );
       let best: TriEvaluation | null = null;
       for (const evaluation of evaluations) {
@@ -276,15 +377,24 @@ export async function detectTriangularOpportunities(
       if (best.spreadBps > -10) {
         const refinePcts = [50n, 75n, 125n, 150n];
         const refineSizes = new Map<string, bigint>();
+        const maxSize = route.sizes[route.sizes.length - 1]!;
         for (const pct of refinePcts) {
           const size = (best.amountIn * pct) / 100n;
-          if (size > 0n && size <= sizes[sizes.length - 1]!) {
+          if (size > 0n && size <= maxSize) {
             refineSizes.set(size.toString(), size);
           }
         }
         const refined = await Promise.all(
           [...refineSizes.values()].map((size) =>
-            evaluateTriangle(input, quoteFn, route.hops, size),
+            evaluateTriangle(
+              input,
+              quoteFn,
+              route.hops,
+              size,
+              route.loanToken,
+              route.loanPriceUsd,
+              route.liquidity,
+            ),
           ),
         );
         for (const evaluation of refined) {
@@ -295,7 +405,13 @@ export async function detectTriangularOpportunities(
       }
 
       if (!best) continue;
-      const withRoute: TriCandidate = { ...best, pairLabel: route.pairLabel, hops: route.hops };
+      const withRoute: TriCandidate = {
+        ...best,
+        pairLabel: route.pairLabel,
+        loanToken: route.loanToken,
+        loanPriceUsd: route.loanPriceUsd,
+        hops: route.hops,
+      };
       observedAll.push(withRoute);
 
       // 3-hop uses slightly more gas (~1.5x); require clearing minProfitUsd + gasCostUsd.
@@ -313,7 +429,7 @@ export async function detectTriangularOpportunities(
       .slice(0, 5)
       .map((candidate) => {
         const loanAmountUsd =
-          (Number(candidate.amountIn) / 10 ** input.weth.decimals) * input.wethPriceUsd;
+          (Number(candidate.amountIn) / 10 ** candidate.loanToken.decimals) * candidate.loanPriceUsd;
         const flashFeeUsd =
           (loanAmountUsd * PROVIDER_FEE_BPS[candidate.provider]) / 10_000;
         const [h0, h1, h2] = candidate.hops;

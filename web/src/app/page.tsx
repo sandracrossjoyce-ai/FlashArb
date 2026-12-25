@@ -159,18 +159,48 @@ export default function Page() {
             <div className="stack">
               <section className="stat-grid">
                 <StatCard
-                  label="Total Net Profit"
+                  label={
+                    data.status.dryRun ? 'Could Have Made (Verified)' : 'Total Net Profit'
+                  }
                   value={formatUsd(data.stats.netProfitUsd)}
-                  hint={`${formatUsd(data.stats.totalProfitUsd)} won · ${formatUsd(data.stats.totalGasUsd)} gas`}
-                  helpText="Realized profit across completed trades after subtracting gas costs."
-                  tone={data.stats.netProfitUsd > 0 ? 'positive' : data.stats.netProfitUsd < 0 ? 'negative' : 'neutral'}
+                  hint={
+                    data.status.dryRun
+                      ? `${data.stats.simulated} sim ${data.stats.simulated === 1 ? 'win' : 'wins'} · ${formatUsd(data.stats.detectedPotentialUsd)} burst potential (${data.stats.detectedBursts} bursts)`
+                      : `${formatUsd(data.stats.totalProfitUsd)} won · ${formatUsd(data.stats.totalGasUsd)} gas`
+                  }
+                  helpText={
+                    data.status.dryRun
+                      ? 'Cumulative net profit across on-chain Practice OK simulations after subtracting estimated Base gas. Burst potential shows the de-duplicated top-1 detected spread per scan burst.'
+                      : 'Realized profit across completed live trades after subtracting actual ETH gas costs.'
+                  }
+                  tone={
+                    data.stats.netProfitUsd > 0
+                      ? 'positive'
+                      : data.stats.netProfitUsd < 0
+                        ? 'negative'
+                        : 'neutral'
+                  }
                 />
                 <StatCard
-                  label="Today's Profit"
+                  label={data.status.dryRun ? 'Today (Simulated)' : "Today's Profit"}
                   value={formatUsd(data.stats.todayProfitUsd)}
-                  hint={`${data.stats.confirmed} wins · ${data.stats.reverted} reverted`}
-                  helpText="Net profit or gas spent since midnight UTC."
-                  tone={data.stats.todayProfitUsd > 0 ? 'positive' : data.stats.todayProfitUsd < 0 ? 'negative' : 'neutral'}
+                  hint={
+                    data.status.dryRun
+                      ? `${data.stats.simulated} ok · ${data.stats.reverted} reverted · ${formatUsd(data.stats.todayDetectedPotentialUsd)} potential`
+                      : `${data.stats.confirmed} wins · ${data.stats.reverted} reverted`
+                  }
+                  helpText={
+                    data.status.dryRun
+                      ? 'Simulated Practice OK net profit since midnight, alongside today’s de-duplicated detected burst potential.'
+                      : 'Net profit or gas spent since midnight UTC.'
+                  }
+                  tone={
+                    data.stats.todayProfitUsd > 0
+                      ? 'positive'
+                      : data.stats.todayProfitUsd < 0
+                        ? 'negative'
+                        : 'neutral'
+                  }
                 />
                 <StatCard
                   label="Closest Live Trade"
@@ -209,15 +239,26 @@ export default function Page() {
                 <section className="panel chart-panel">
                   <div className="panel-head">
                     <div>
-                      <h2>Profit History</h2>
-                      <span className="muted small">Completed trades over time</span>
+                      <h2>{data.status.dryRun ? 'Profit History (Practice)' : 'Profit History'}</h2>
+                      <span className="muted small">
+                        {data.status.dryRun
+                          ? 'Verified Practice OK net profit vs. de-duplicated best-per-scan potential'
+                          : 'Completed live trades over time'}
+                      </span>
                     </div>
                     <span className="muted small">
                       {data.stats.totalTrades} total{' '}
                       {data.stats.totalTrades === 1 ? 'trade' : 'trades'}
+                      {data.status.dryRun && data.stats.detectedBursts > 0
+                        ? ` · ${data.stats.detectedBursts} bursts`
+                        : ''}
                     </span>
                   </div>
-                  <PnlChart points={data.pnlSeries} />
+                  <PnlChart
+                    points={data.pnlSeries}
+                    potentialPoints={data.potentialPnlSeries}
+                    isPaperMode={data.status.dryRun}
+                  />
                 </section>
 
                 <StatusPanel status={data.status} generatedAt={data.generatedAt} />

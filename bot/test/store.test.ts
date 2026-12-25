@@ -101,4 +101,106 @@ describe('Store', () => {
     await store.releaseScanLock();
     await store.close();
   });
+
+  it('tracks Practice OK net profit and de-duplicates overlapping scan bursts in paper mode', () => {
+    const dir = makeDir();
+    const store = new Store('paper', dir);
+    const t0 = Date.now() - 120_000;
+
+    // Burst 1: 3 overlapping opportunities within 2 seconds (best net = 1.32 - 0.05 = 1.27)
+    store.addOpportunity({ ...opportunity, id: 'b1-1', createdAt: t0, expectedProfitUsd: 0.45, gasCostUsd: 0.05 });
+    store.addOpportunity({ ...opportunity, id: 'b1-2', createdAt: t0 + 800, expectedProfitUsd: 1.32, gasCostUsd: 0.05 });
+    store.addOpportunity({ ...opportunity, id: 'b1-3', createdAt: t0 + 1_500, expectedProfitUsd: 0.90, gasCostUsd: 0.05 });
+
+    // Burst 2: 15 seconds later (best net = 0.85 - 0.05 = 0.80)
+    store.addOpportunity({ ...opportunity, id: 'b2-1', createdAt: t0 + 15_000, expectedProfitUsd: 0.85, gasCostUsd: 0.05 });
+
+    // 1 Practice OK win ($1.32 gross, $0.05 est gas => $1.27 net) + 1 reverted ($0)
+    store.recordTrade({
+      id: 't-sim-1',
+      opportunityId: 'b1-2',
+      createdAt: t0 + 1_000,
+      pair: 'WETH↔LINK↔USDC',
+      provider: 'balancer',
+      loanAmountUsd: 375,
+      profitUsd: 1.32,
+      gasCostUsd: 0.05,
+      status: 'simulated',
+    });
+    store.recordTrade({
+      id: 't-rev-1',
+      opportunityId: 'b2-1',
+      createdAt: t0 + 16_000,
+      pair: 'WETH/USDC',
+      provider: 'balancer',
+      loanAmountUsd: 500,
+      profitUsd: 0,
+      gasCostUsd: 0,
+      status: 'reverted',
+    });
+
+    const snap = store.snapshot({
+      online: true,
+      mode: 'paper',
+      dryRun: true,
+      chainId: 8453,
+      chainName: 'Base',
+      startedAt: t0,
+      uptimeSec: 120,
+      poolCount: 10,
+      scans: 5,
+      opportunities: 4,
+      trades: 2,
+      paused: false,
+      version: 'test',
+    });
+
+    expect(snap.stats.simulated).toBe(1);
+    expect(snap.stats.reverted).toBe(1);
+    expect(snap.stats.netProfitUsd).toBeCloseTo(1.27, 6);
+    expect(snap.stats.winRate).toBeCloseTo(0.5, 6);
+    expect(snap.stats.detectedBursts).toBe(2);
+    expect(snap.stats.detectedPotentialUsd).toBeCloseTo(2.07, 6);
+    expect(snap.pnlSeries).toHaveLength(3); // anchor + 2 trades
+    expect(snap.pnlSeries[1]!.pnl).toBeCloseTo(1.27, 6);
+    expect(snap.pnlSeries[2]!.pnl).toBeCloseTo(1.27, 6);
+    expect(snap.potentialPnlSeries).toHaveLength(3); // anchor + 2 bursts
+    expect(snap.potentialPnlSeries![2]!.pnl).toBeCloseTo(2.07, 6);
+  });
+
+  it('excludes simulated trades from live mode net profit', () => {
+    const dir = makeDir();
+    const store = new Store('live', dir);
+    const now = Date.now();
+    store.recordTrade({
+      id: 't-sim',
+      opportunityId: 'o1',
+      createdAt: now,
+      pair: 'WETH/USDC',
+      provider: 'balancer',
+      loanAmountUsd: 500,
+      profitUsd: 5,
+      gasCostUsd: 0.05,
+      status: 'simulated',
+    });
+
+    const snap = store.snapshot({
+      online: true,
+      mode: 'live',
+      dryRun: false,
+      chainId: 8453,
+      chainName: 'Base',
+      startedAt: now,
+      uptimeSec: 10,
+      poolCount: 10,
+      scans: 1,
+      opportunities: 0,
+      trades: 1,
+      paused: false,
+      version: 'test',
+    });
+
+    expect(snap.stats.netProfitUsd).toBe(0);
+    expect(snap.pnlSeries).toHaveLength(0);
+  });
 });

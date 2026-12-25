@@ -9,6 +9,10 @@ export interface BlockSourceOptions {
   pollIntervalMs: number;
   /** Treat the subscription as dead after this long without a header. */
   staleAfterMs?: number;
+  /** Initial backoff before retrying a dropped WebSocket subscription (default 15s). */
+  reconnectDelayMs?: number;
+  /** Maximum backoff between WebSocket reconnect attempts (default 120s). */
+  maxReconnectDelayMs?: number;
   onBlock: (blockNumber?: bigint, baseFeePerGas?: bigint | null) => void;
   onError?: (error: Error) => void;
   onModeChange?: (mode: BlockSourceMode) => void;
@@ -16,16 +20,21 @@ export interface BlockSourceOptions {
 
 const DEFAULT_STALE_MS = 30_000;
 const WATCHDOG_INTERVAL_MS = 10_000;
+const DEFAULT_RECONNECT_MS = 15_000;
+const DEFAULT_MAX_RECONNECT_MS = 120_000;
 
 /**
  * Emits block events from `newHeads` over WebSocket, falling back to interval
- * polling when the subscription errors, closes, or goes silent.
+ * polling when the subscription errors, closes, or goes silent, and
+ * automatically re-attempting the WebSocket subscription with exponential backoff.
  */
 export class BlockSource {
   private mode: BlockSourceMode = 'poll';
   private unwatch?: () => void;
   private pollTimer?: NodeJS.Timeout;
   private watchdogTimer?: NodeJS.Timeout;
+  private reconnectTimer?: NodeJS.Timeout;
+  private reconnectAttempt = 0;
   private lastBlockAt = 0;
   private lastBlockNumber?: bigint;
   private stopped = false;
@@ -55,8 +64,10 @@ export class BlockSource {
 
   private subscribe(): void {
     const client = this.options.wsClient;
-    if (!client) return;
+    if (!client || this.stopped) return;
 
+    this.clearTimers();
+    this.unsubscribe();
     this.mode = 'websocket';
     this.lastBlockAt = Date.now();
 
@@ -79,6 +90,7 @@ export class BlockSource {
   private handleBlock(blockNumber: bigint | null, baseFeePerGas?: bigint | null): void {
     if (this.stopped) return;
     this.lastBlockAt = Date.now();
+    this.reconnectAttempt = 0;
 
     if (blockNumber !== null) {
       if (this.lastBlockNumber !== undefined && blockNumber <= this.lastBlockNumber) return;
@@ -102,6 +114,23 @@ export class BlockSource {
     this.clearTimers();
     this.unsubscribe();
     this.usePolling();
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || !this.options.wsClient || this.reconnectTimer) return;
+    const baseDelay = Math.max(1_000, this.options.reconnectDelayMs ?? DEFAULT_RECONNECT_MS);
+    const maxDelay = Math.max(baseDelay, this.options.maxReconnectDelayMs ?? DEFAULT_MAX_RECONNECT_MS);
+    const delay = Math.min(maxDelay, baseDelay * 2 ** Math.min(this.reconnectAttempt, 6));
+    this.reconnectAttempt++;
+
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (!this.stopped && this.mode === 'poll') {
+        this.subscribe();
+      }
+    }, delay);
+    this.reconnectTimer.unref?.();
   }
 
   private usePolling(): void {
@@ -121,6 +150,8 @@ export class BlockSource {
     this.pollTimer = undefined;
     if (this.watchdogTimer) clearInterval(this.watchdogTimer);
     this.watchdogTimer = undefined;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
   }
 
   private unsubscribe(): void {
