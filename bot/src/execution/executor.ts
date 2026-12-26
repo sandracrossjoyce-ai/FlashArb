@@ -31,15 +31,57 @@ export interface ExecutionResult {
   simulation: 'ok' | 'revert' | 'skipped';
 }
 
-function shortError(error: unknown): string {
-  const record = error as { shortMessage?: unknown; message?: unknown };
-  if (typeof record?.shortMessage === 'string' && record.shortMessage.length > 0) {
-    return record.shortMessage.slice(0, 300);
+const KNOWN_REVERT_SIGNATURES: Record<string, string> = {
+  '0x42301c23': 'Aerodrome InsufficientOutputAmount (price moved before swap)',
+  '0x8199f5f3': 'SlippageCheckFailed (received less than minAmountOut)',
+  '0x675cae38': 'NotProfitable (output below loan repayment + minProfit)',
+};
+
+export function shortError(error: unknown): string {
+  const record = error as {
+    shortMessage?: unknown;
+    message?: unknown;
+    cause?: { data?: { errorName?: unknown; args?: unknown[] }; signature?: unknown };
+  };
+
+  const raw =
+    typeof record?.shortMessage === 'string' && record.shortMessage.length > 0
+      ? record.shortMessage
+      : typeof record?.message === 'string' && record.message.length > 0
+        ? record.message
+        : String(error);
+
+  const errorName = record?.cause?.data?.errorName;
+  if (typeof errorName === 'string' && errorName.length > 0) {
+    if (errorName === 'NotProfitable') {
+      return 'NotProfitable: final output fell below loan repayment + minProfit';
+    }
+    if (errorName === 'InsufficientOutput') {
+      return 'InsufficientOutput: swap received less than minAmountOut (slippage)';
+    }
+    return `Contract reverted: ${errorName}`;
   }
-  if (typeof record?.message === 'string' && record.message.length > 0) {
-    return record.message.slice(0, 300);
+
+  for (const [sig, friendly] of Object.entries(KNOWN_REVERT_SIGNATURES)) {
+    if (raw.toLowerCase().includes(sig)) {
+      return friendly;
+    }
   }
-  return String(error).slice(0, 300);
+
+  if (/too little received/i.test(raw)) {
+    return 'Slippage: Too little received (spread closed before execution)';
+  }
+
+  if (/reverted with the following reason:/i.test(raw)) {
+    const cleaned = raw.replace(/\s+/g, ' ').trim();
+    return cleaned.slice(0, 300);
+  }
+
+  if (/^The contract function "execute" reverted\.$/i.test(raw.trim())) {
+    return 'Reverted without reason (spread/slippage check failed on DEX router)';
+  }
+
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 300);
 }
 
 export class ExecutionService {

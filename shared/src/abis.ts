@@ -140,6 +140,36 @@ export const flashArbExecutorAbi = [
       { name: 'allowed', type: 'bool', indexed: false },
     ],
   },
+  { type: 'error', name: 'NotKeeper', inputs: [] },
+  { type: 'error', name: 'NotFlashProvider', inputs: [] },
+  { type: 'error', name: 'Inactive', inputs: [] },
+  { type: 'error', name: 'ContractPaused', inputs: [] },
+  { type: 'error', name: 'Expired', inputs: [] },
+  { type: 'error', name: 'EmptyPlan', inputs: [] },
+  { type: 'error', name: 'InvalidProvider', inputs: [] },
+  { type: 'error', name: 'InvalidSwapKind', inputs: [] },
+  { type: 'error', name: 'InvalidRouter', inputs: [] },
+  { type: 'error', name: 'InvalidToken', inputs: [] },
+  { type: 'error', name: 'InvalidCallback', inputs: [] },
+  { type: 'error', name: 'ZeroMinOut', inputs: [] },
+  { type: 'error', name: 'ZeroMinProfit', inputs: [] },
+  { type: 'error', name: 'ZeroAddress', inputs: [] },
+  {
+    type: 'error',
+    name: 'NotProfitable',
+    inputs: [
+      { name: 'balance', type: 'uint256' },
+      { name: 'required', type: 'uint256' },
+    ],
+  },
+  {
+    type: 'error',
+    name: 'InsufficientOutput',
+    inputs: [
+      { name: 'received', type: 'uint256' },
+      { name: 'minimum', type: 'uint256' },
+    ],
+  },
 ] as const;
 
 export const uniswapV3FactoryAbi = [

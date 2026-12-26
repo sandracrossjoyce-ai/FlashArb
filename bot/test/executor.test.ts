@@ -16,7 +16,7 @@ import {
 } from '@fla/shared';
 import type { BotConfig } from '../src/config';
 import type { BotPublicClient } from '../src/chain/client';
-import { ExecutionService } from '../src/execution/executor';
+import { ExecutionService, shortError } from '../src/execution/executor';
 import { Notifier } from '../src/ops/telegram';
 import { RiskManager } from '../src/state/risk';
 import { Store } from '../src/state/store';
@@ -318,5 +318,30 @@ describe('ExecutionService', () => {
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('formats known revert signatures and custom errors into readable messages', () => {
+    expect(
+      shortError({
+        shortMessage: 'The contract function "execute" reverted with the following signature: 0x42301c23',
+      }),
+    ).toContain('Aerodrome InsufficientOutputAmount');
+
+    expect(
+      shortError({
+        shortMessage: 'The contract function "execute" reverted.',
+        cause: { data: { errorName: 'NotProfitable' } },
+      }),
+    ).toContain('NotProfitable');
+
+    expect(
+      shortError({
+        shortMessage: 'The contract function "execute" reverted with the following reason:\nToo little received',
+      }),
+    ).toContain('Too little received');
+
+    expect(
+      shortError({ shortMessage: 'The contract function "execute" reverted.' }),
+    ).toContain('spread/slippage check failed');
   });
 });
